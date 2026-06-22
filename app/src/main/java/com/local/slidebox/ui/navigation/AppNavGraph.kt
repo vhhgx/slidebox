@@ -1,0 +1,123 @@
+package com.local.slidebox.ui.navigation
+
+import android.app.PendingIntent
+import android.net.Uri
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.local.slidebox.LocalAppContainer
+import com.local.slidebox.data.model.PhotoSourceType
+import com.local.slidebox.ui.screen.AlbumScreen
+import com.local.slidebox.ui.screen.HomeScreen
+import com.local.slidebox.ui.screen.SettingsScreen
+import com.local.slidebox.ui.screen.SortScreen
+import com.local.slidebox.viewmodel.AlbumViewModel
+import com.local.slidebox.viewmodel.AlbumViewModelFactory
+import com.local.slidebox.viewmodel.HomeViewModel
+import com.local.slidebox.viewmodel.HomeViewModelFactory
+import com.local.slidebox.viewmodel.SortViewModel
+import com.local.slidebox.viewmodel.SortViewModelFactory
+
+@Composable
+fun AppNavGraph(
+    hasPermission: Boolean,
+    requestPermission: ((Boolean) -> Unit) -> Unit,
+    openSettings: () -> Unit,
+    launchScopedStorageRequest: (PendingIntent, (Boolean) -> Unit) -> Unit
+) {
+    val navController = rememberNavController()
+    val app = LocalAppContainer.current
+
+    NavHost(navController = navController, startDestination = Routes.HOME) {
+        composable(Routes.HOME) {
+            val vm: HomeViewModel = viewModel(
+                factory = HomeViewModelFactory(app.mediaRepository, app.albumRepository)
+            )
+            val state by vm.uiState.collectAsState()
+            LaunchedEffect(hasPermission) { vm.refresh(hasPermission) }
+            HomeScreen(
+                state = state,
+                onRefresh = { vm.refresh(state.hasPermission) },
+                onRequestPermission = { requestPermission { granted -> vm.refresh(granted) } },
+                onOpenSettings = openSettings,
+                onOpenSort = { source, albumId -> navController.navigate(sortRoute(source, albumId)) },
+                onOpenAlbums = { navController.navigate(Routes.ALBUMS) },
+                onOpenMore = { navController.navigate(Routes.SETTINGS) }
+            )
+        }
+
+        composable(Routes.ALBUMS) {
+            val vm: AlbumViewModel = viewModel(factory = AlbumViewModelFactory(app.mediaRepository))
+            val state by vm.uiState.collectAsState()
+            LaunchedEffect(Unit) { vm.refresh() }
+            AlbumScreen(
+                state = state,
+                onRefresh = vm::refresh,
+                onOpenHome = { navController.navigate(Routes.HOME) { popUpTo(Routes.HOME) { inclusive = true } } },
+                onOpenMore = { navController.navigate(Routes.SETTINGS) },
+                onOpenAlbum = { album -> navController.navigate(sortRoute(PhotoSourceType.ALBUM, album.id)) }
+            )
+        }
+
+        composable(
+            route = Routes.SORT,
+            arguments = listOf(
+                navArgument("sourceType") { type = NavType.StringType },
+                navArgument("albumId") { type = NavType.StringType; nullable = true; defaultValue = null }
+            )
+        ) { entry ->
+            val source = PhotoSourceType.fromRoute(entry.arguments?.getString("sourceType"))
+            val albumId = entry.arguments?.getString("albumId")?.let(Uri::decode)
+            val vm: SortViewModel = viewModel(
+                key = "sort-${source.name}-$albumId",
+                factory = SortViewModelFactory(app.mediaRepository, app.albumRepository, app.sortHistoryRepository, source, albumId)
+            )
+            val state by vm.uiState.collectAsState()
+            SortScreen(
+                state = state,
+                onBack = { navController.popBackStack() },
+                onPrevious = vm::previousPhoto,
+                onNext = vm::nextPhoto,
+                onDelete = vm::deleteCurrentPhoto,
+                onMoveToAlbum = vm::moveCurrentPhoto,
+                onCreateAlbum = vm::createAlbum,
+                onRefresh = vm::load,
+                onClearMessages = vm::clearMessages,
+                onScopedStorageRequest = launchScopedStorageRequest,
+                onScopedStorageResult = vm::onScopedStorageResult,
+                onConfirmPendingActions = vm::confirmPendingActions,
+                onUndoLastQueuedAction = vm::undoLastQueuedAction,
+                onRestoreQueuedDelete = vm::restoreQueuedDelete,
+                onRestoreQueuedDeletes = vm::restoreQueuedDeletes,
+                onKeepQueuedDeletes = vm::keepQueuedDeletes,
+                onDiscardPendingActions = vm::discardPendingActions
+            )
+        }
+
+        composable(Routes.SETTINGS) {
+            SettingsScreen(
+                hasPermission = hasPermission,
+                onBack = { navController.popBackStack() },
+                onRequestPermission = { requestPermission { } },
+                onOpenSettings = openSettings
+            )
+        }
+    }
+}
+
+private object Routes {
+    const val HOME = "home"
+    const val ALBUMS = "albums"
+    const val SETTINGS = "settings"
+    const val SORT = "sort/{sourceType}?albumId={albumId}"
+}
+
+private fun sortRoute(sourceType: PhotoSourceType, albumId: String?): String =
+    "sort/${sourceType.name}?albumId=${Uri.encode(albumId.orEmpty())}"

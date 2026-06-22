@@ -1,0 +1,25 @@
+# Gradle / Android build outputs
+build/
+*/build/
+
+# Local machine config
+local.properties
+
+# Android Studio / Kotlin / Gradle caches
+.idea/
+.gradle/
+.kotlin/
+
+# Android generated/native build dirs
+.externalNativeBuild/
+.cxx/
+captures/
+tmp/
+
+# Build artifacts
+*.apk
+*.ap_
+*.aab
+
+# Logs
+*.log
