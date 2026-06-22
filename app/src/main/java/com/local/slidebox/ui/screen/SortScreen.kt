@@ -187,7 +187,9 @@ fun SortScreen(
                 state = state,
                 onMoveToAlbum = onMoveToAlbum,
                 onCreateAlbumClick = { showCreateDialog = true },
-                onCancel = { confirmSheet = ConfirmSheetMode.CANCEL },
+                onCancel = {
+                    if (state.queuedActions.isEmpty()) onBack() else confirmSheet = ConfirmSheetMode.CANCEL
+                },
                 onDone = { confirmSheet = ConfirmSheetMode.FINISH }
             )
         }
