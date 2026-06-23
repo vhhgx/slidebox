@@ -24,7 +24,8 @@ fun SettingsScreen(
     hasPermission: Boolean,
     onBack: () -> Unit,
     onRequestPermission: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenSyncSettings: () -> Unit
 ) {
     Scaffold(
         topBar = {
@@ -43,6 +44,8 @@ fun SettingsScreen(
             Button(onClick = onRequestPermission) { Text("请求权限") }
             Button(onClick = onOpenSettings) { Text("打开系统设置") }
             Text("移动和删除照片会使用 Android 系统确认流程，不申请文件管理权限。")
+            Text("同步", style = MaterialTheme.typography.titleLarge)
+            Button(onClick = onOpenSyncSettings) { Text("同步设置") }
         }
     }
 }

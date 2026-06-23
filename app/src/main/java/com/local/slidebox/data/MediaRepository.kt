@@ -2,16 +2,19 @@ package com.local.slidebox.data
 
 import android.app.PendingIntent
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import com.local.slidebox.data.model.AlbumItem
 import com.local.slidebox.data.model.MediaOperationResult
 import com.local.slidebox.data.model.PhotoItem
 import com.local.slidebox.util.FileMoveHelper
 import com.local.slidebox.util.MediaStoreHelper
+import java.io.InputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -107,6 +110,36 @@ class MediaRepository(
         runCatching { queryPhotos(selection, selectionArgs, limit, offset) }
     }
 
+
+    suspend fun insertImage(relativePath: String, displayName: String, input: InputStream): Result<PhotoItem?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targetPath = relativePath.ifBlank { "Pictures/Slidebox/" }.let { if (it.endsWith("/")) it else "$it/" }
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, mimeTypeFor(displayName))
+                put(MediaStore.Images.Media.RELATIVE_PATH, targetPath)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStoreHelper.imageCollection, values) ?: error("无法创建本地图片")
+            resolver.openOutputStream(uri)?.use { output -> input.copyTo(output) } ?: error("无法写入本地图片")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            }
+            queryPhotos("${MediaStore.Images.Media._ID} = ?", arrayOf(ContentUris.parseId(uri).toString()), limit = 1).firstOrNull()
+        }
+    }
+
+    suspend fun createBatchTrashRequest(photos: List<PhotoItem>): MediaOperationResult = withContext(Dispatchers.IO) {
+        if (photos.isEmpty()) return@withContext MediaOperationResult.Success
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            MediaOperationResult.PermissionRequired(
+                MediaStore.createTrashRequest(resolver, photos.map { it.uri }, true)
+            )
+        } else {
+            deletePhotosSequentially(photos)
+        }
+    }
+
     suspend fun movePhotoToAlbum(photo: PhotoItem, albumName: String): MediaOperationResult =
         withContext(Dispatchers.IO) {
             tryMovePhotoToAlbum(photo, albumName)
@@ -178,6 +211,25 @@ class MediaRepository(
             if (pendingIntent != null) return MediaOperationResult.PermissionRequired(pendingIntent)
         }
         return null
+    }
+
+    private fun deletePhotosSequentially(photos: List<PhotoItem>): MediaOperationResult {
+        photos.forEach { photo ->
+            try {
+                val deleted = resolver.delete(photo.uri, null, null)
+                if (deleted <= 0) return MediaOperationResult.Failed("图片不存在或已被删除：${photo.displayName}")
+            } catch (exception: SecurityException) {
+                return recoverPermission(exception) ?: MediaOperationResult.Failed(exception.message ?: "删除失败：${photo.displayName}")
+            } catch (exception: Exception) {
+                return MediaOperationResult.Failed(exception.message ?: "删除失败：${photo.displayName}")
+            }
+        }
+        return MediaOperationResult.Success
+    }
+
+    private fun mimeTypeFor(displayName: String): String {
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "image/jpeg"
     }
 
     private fun countPhotos(): Int {

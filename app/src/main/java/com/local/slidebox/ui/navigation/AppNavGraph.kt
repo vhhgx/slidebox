@@ -18,12 +18,15 @@ import com.local.slidebox.ui.screen.AlbumScreen
 import com.local.slidebox.ui.screen.HomeScreen
 import com.local.slidebox.ui.screen.SettingsScreen
 import com.local.slidebox.ui.screen.SortScreen
+import com.local.slidebox.ui.screen.SyncSettingsScreen
 import com.local.slidebox.viewmodel.AlbumViewModel
 import com.local.slidebox.viewmodel.AlbumViewModelFactory
 import com.local.slidebox.viewmodel.HomeViewModel
 import com.local.slidebox.viewmodel.HomeViewModelFactory
 import com.local.slidebox.viewmodel.SortViewModel
 import com.local.slidebox.viewmodel.SortViewModelFactory
+import com.local.slidebox.viewmodel.SyncSettingsViewModel
+import com.local.slidebox.viewmodel.SyncSettingsViewModelFactory
 
 @Composable
 fun AppNavGraph(
@@ -54,15 +57,27 @@ fun AppNavGraph(
         }
 
         composable(Routes.ALBUMS) {
-            val vm: AlbumViewModel = viewModel(factory = AlbumViewModelFactory(app.mediaRepository))
+            val vm: AlbumViewModel = viewModel(factory = AlbumViewModelFactory(app.mediaRepository, app.syncRepository))
             val state by vm.uiState.collectAsState()
             LaunchedEffect(Unit) { vm.refresh() }
+            LaunchedEffect(state.lastSyncResult?.pendingTrashIntent) {
+                val pending = state.lastSyncResult?.pendingTrashIntent ?: return@LaunchedEffect
+                launchScopedStorageRequest(pending) { granted -> vm.onTrashRequestResult(granted) }
+            }
             AlbumScreen(
                 state = state,
                 onRefresh = vm::refresh,
                 onOpenHome = { navController.navigate(Routes.HOME) { popUpTo(Routes.HOME) { inclusive = true } } },
                 onOpenMore = { navController.navigate(Routes.SETTINGS) },
-                onOpenAlbum = { album -> navController.navigate(sortRoute(PhotoSourceType.ALBUM, album.id)) }
+                onOpenAlbum = { album -> navController.navigate(sortRoute(PhotoSourceType.ALBUM, album.id)) },
+                onOpenSyncSettings = { navController.navigate(Routes.SYNC_SETTINGS) },
+                onOpenSyncChooser = vm::openSyncChooser,
+                onDismissSyncChooser = vm::dismissSyncChooser,
+                onPreviewSyncAlbum = vm::previewSelectedAlbumSync,
+                onConfirmSyncAlbum = vm::syncSelectedAlbum,
+                onClearSyncPreview = vm::clearSyncPreview,
+                onClearSyncResult = vm::clearSyncResult,
+                onClearError = vm::clearError
             )
         }
 
@@ -106,7 +121,36 @@ fun AppNavGraph(
                 hasPermission = hasPermission,
                 onBack = { navController.popBackStack() },
                 onRequestPermission = { requestPermission { } },
-                onOpenSettings = openSettings
+                onOpenSettings = openSettings,
+                onOpenSyncSettings = { navController.navigate(Routes.SYNC_SETTINGS) }
+            )
+        }
+
+        composable(Routes.SYNC_SETTINGS) {
+            val vm: SyncSettingsViewModel = viewModel(
+                factory = SyncSettingsViewModelFactory(app.syncRepository, app.mediaRepository)
+            )
+            val state by vm.uiState.collectAsState()
+            LaunchedEffect(state.lastSyncResult?.pendingTrashIntent) {
+                val pending = state.lastSyncResult?.pendingTrashIntent ?: return@LaunchedEffect
+                launchScopedStorageRequest(pending) { granted -> vm.onTrashRequestResult(granted) }
+            }
+            SyncSettingsScreen(
+                state = state,
+                onBack = { navController.popBackStack() },
+                onRefreshAlbums = vm::refreshAlbums,
+                onTestAccount = vm::testAccount,
+                onSaveAccount = vm::saveAccount,
+                onDeleteAccount = vm::deleteAccount,
+                onSaveRule = vm::saveRule,
+                onAddDirectory = vm::addDirectoryTarget,
+                onOpenSyncChooser = vm::openSyncChooser,
+                onDismissSyncChooser = vm::dismissSyncChooser,
+                onPreviewSyncTarget = vm::previewSelectedTargetSync,
+                onConfirmSyncTarget = vm::syncSelectedTarget,
+                onClearSyncPreview = vm::clearSyncPreview,
+                onClearSyncResult = vm::clearSyncResult,
+                onClearMessages = vm::clearMessages
             )
         }
     }
@@ -116,6 +160,7 @@ private object Routes {
     const val HOME = "home"
     const val ALBUMS = "albums"
     const val SETTINGS = "settings"
+    const val SYNC_SETTINGS = "sync_settings"
     const val SORT = "sort/{sourceType}?albumId={albumId}"
 }
 
