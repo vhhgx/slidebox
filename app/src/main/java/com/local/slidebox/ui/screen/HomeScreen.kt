@@ -50,6 +50,7 @@ import com.local.slidebox.viewmodel.HomeUiState
 @Composable
 fun HomeScreen(
     state: HomeUiState,
+    hasPartialPhotoAccess: Boolean,
     onRefresh: () -> Unit,
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -75,6 +76,7 @@ fun HomeScreen(
         when {
             !state.hasPermission -> PermissionContent(
                 modifier = Modifier.padding(padding),
+                hasPartialPhotoAccess = hasPartialPhotoAccess,
                 onRequestPermission = onRequestPermission,
                 onOpenSettings = onOpenSettings
             )
@@ -113,6 +115,7 @@ fun HomeScreen(
 @Composable
 private fun PermissionContent(
     modifier: Modifier,
+    hasPartialPhotoAccess: Boolean,
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -121,9 +124,18 @@ private fun PermissionContent(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text("需要照片访问权限才能整理本地图片。", style = MaterialTheme.typography.titleMedium)
+        Text(
+            if (hasPartialPhotoAccess) {
+                "当前只允许访问部分照片。整理和同步完整相册需要允许访问所有照片。"
+            } else {
+                "需要照片访问权限才能整理本地图片。"
+            },
+            style = MaterialTheme.typography.titleMedium
+        )
         Spacer(Modifier.height(16.dp))
-        TextButton(onClick = onRequestPermission) { Text("授权访问照片") }
+        TextButton(onClick = onRequestPermission) {
+            Text(if (hasPartialPhotoAccess) "允许访问所有照片" else "授权访问照片")
+        }
         TextButton(onClick = onOpenSettings) { Text("打开系统设置") }
     }
 }

@@ -5,25 +5,41 @@ import androidx.lifecycle.viewModelScope
 import com.local.slidebox.data.MediaRepository
 import com.local.slidebox.data.model.AlbumItem
 import com.local.slidebox.data.sync.SyncAccount
+import com.local.slidebox.data.sync.SyncConflictPolicy
+import com.local.slidebox.data.sync.SyncDeletionApproval
+import com.local.slidebox.data.sync.SyncProgress
 import com.local.slidebox.data.sync.SyncRepository
 import com.local.slidebox.data.sync.SyncPreview
 import com.local.slidebox.data.sync.SyncRunResult
+import com.local.slidebox.data.sync.SyncOperationStatus
+import com.local.slidebox.data.sync.SyncOperationType
+import com.local.slidebox.data.sync.SyncTrashPermissionResultHandler
+import com.local.slidebox.data.sync.hasBlockingErrors
+import com.local.slidebox.data.sync.isReadyToExecute
+import com.local.slidebox.data.sync.toDisplayText
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 data class AlbumUiState(
     val isLoading: Boolean = false,
     val isSyncing: Boolean = false,
+    val syncProgress: SyncProgress? = null,
+    val syncStatusText: String? = null,
     val albums: List<AlbumItem> = emptyList(),
+    val configuredSyncAlbumIds: Set<String> = emptySet(),
+    val syncingAlbumId: String? = null,
     val syncAccounts: List<SyncAccount> = emptyList(),
     val selectedSyncAlbum: AlbumItem? = null,
     val pendingSyncAccountId: String? = null,
     val syncPreview: SyncPreview? = null,
     val lastSyncResult: SyncRunResult? = null,
+    val conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap(),
+    val pendingAuthorizationResolutionLogIds: Set<String> = emptySet(),
     val error: String? = null
 )
 
@@ -33,6 +49,35 @@ class AlbumViewModel(
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(AlbumUiState())
     val uiState: StateFlow<AlbumUiState> = _uiState.asStateFlow()
+    private var previewJob: Job? = null
+    private var previewRequestId: Long = 0L
+
+    init {
+        syncRepository?.let { repository ->
+            viewModelScope.launch {
+                repository.rules.collect { rules ->
+                    _uiState.update { state ->
+                        state.copy(
+                            configuredSyncAlbumIds = rules
+                                .filter { it.enabled && it.targetId.startsWith("album:") }
+                                .map { it.targetId.removePrefix("album:") }
+                                .toSet()
+                        )
+                    }
+                }
+            }
+            viewModelScope.launch {
+                repository.syncProgress.collect { progress ->
+                    _uiState.update {
+                        it.copy(
+                            syncProgress = progress,
+                            syncStatusText = progress?.toDisplayText() ?: it.syncStatusText
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     fun refresh() {
         viewModelScope.launch {
@@ -48,6 +93,8 @@ class AlbumViewModel(
             _uiState.update { it.copy(error = "同步模块不可用") }
             return
         }
+        if (_uiState.value.isSyncing) return
+        invalidatePreviewRequest()
         viewModelScope.launch {
             val rules = repository.rulesForAlbum(album)
             val accounts = repository.accounts.first().filter { account -> rules.any { it.accountId == account.id } }
@@ -60,59 +107,235 @@ class AlbumViewModel(
     }
 
     fun dismissSyncChooser() {
-        _uiState.update { it.copy(selectedSyncAlbum = null, syncAccounts = emptyList(), syncPreview = null, pendingSyncAccountId = null) }
+        invalidatePreviewRequest()
+        _uiState.update {
+            it.copy(
+                selectedSyncAlbum = null,
+                syncAccounts = emptyList(),
+                syncPreview = null,
+                conflictPolicies = emptyMap(),
+                pendingSyncAccountId = null,
+                isSyncing = false,
+                syncStatusText = null
+            )
+        }
     }
 
     fun previewSelectedAlbumSync(accountId: String?) {
         val album = uiState.value.selectedSyncAlbum ?: return
         val repository = syncRepository ?: return
+        requestAlbumPreview(repository, album, accountId, emptyMap())
+    }
+
+    fun clearSyncPreview() {
+        invalidatePreviewRequest()
+        _uiState.update {
+            it.copy(
+                syncPreview = null,
+                conflictPolicies = emptyMap(),
+                pendingSyncAccountId = null,
+                isSyncing = false,
+                syncStatusText = null
+            )
+        }
+    }
+
+    fun syncSelectedAlbum(deletionApproval: SyncDeletionApproval?) {
+        val currentState = uiState.value
+        if (currentState.isSyncing) return
+        val album = currentState.selectedSyncAlbum ?: return
+        val accountId = currentState.pendingSyncAccountId
+        val repository = syncRepository ?: return
+        val preview = currentState.syncPreview ?: return
+        preview.takeIf { it.hasBlockingErrors() }?.let {
+            _uiState.update { it.copy(error = preview.errors.firstOrNull() ?: "同步预检未通过") }
+            return
+        }
+        val frozenPolicies = currentState.conflictPolicies.toMap()
+        val expectedPlanFingerprint = preview.planFingerprint
+        invalidatePreviewRequest()
+        _uiState.update {
+            it.copy(
+                isSyncing = true,
+                syncingAlbumId = album.id,
+                selectedSyncAlbum = null,
+                syncAccounts = emptyList(),
+                syncPreview = null,
+                conflictPolicies = emptyMap(),
+                pendingSyncAccountId = null,
+                error = null
+            )
+        }
         viewModelScope.launch {
-            _uiState.update { it.copy(isSyncing = true, pendingSyncAccountId = accountId, error = null) }
-            val preview = repository.previewAlbumSync(album, accountId)
+            val result = repository.syncAlbum(
+                album,
+                accountId,
+                frozenPolicies,
+                deletionApproval,
+                expectedPlanFingerprint
+            )
+            val pendingLogId = if (result.pendingTrashIntent != null || result.pendingTrashCount > 0) {
+                repository.latestPendingAuthorizationLog()?.id
+            } else {
+                null
+            }
             _uiState.update {
                 it.copy(
                     isSyncing = false,
-                    syncPreview = preview,
-                    error = preview.errors.firstOrNull()
+                    syncingAlbumId = null,
+                    selectedSyncAlbum = null,
+                    syncAccounts = emptyList(),
+                    syncPreview = null,
+                    conflictPolicies = emptyMap(),
+                    pendingSyncAccountId = null,
+                    lastSyncResult = result,
+                    pendingAuthorizationResolutionLogIds = pendingLogId?.let(::setOf).orEmpty(),
+                    error = null
                 )
             }
         }
     }
 
-    fun clearSyncPreview() {
-        _uiState.update { it.copy(syncPreview = null, pendingSyncAccountId = null) }
+    fun cancelSync() {
+        if (previewJob?.isActive == true) {
+            clearSyncPreview()
+        } else {
+            syncRepository?.cancelCurrentSync()
+        }
     }
 
-    fun syncSelectedAlbum() {
-        val album = uiState.value.selectedSyncAlbum ?: return
-        val accountId = uiState.value.pendingSyncAccountId
+    fun setConflictPolicy(selectionKey: String, policy: SyncConflictPolicy) {
+        val state = _uiState.value
         val repository = syncRepository ?: return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isSyncing = true, error = null) }
-            val result = repository.syncAlbum(album, accountId)
+        val album = state.selectedSyncAlbum ?: return
+        if (state.isSyncing || state.syncPreview == null) return
+        requestAlbumPreview(
+            repository = repository,
+            album = album,
+            accountId = state.pendingSyncAccountId,
+            policies = state.conflictPolicies + (selectionKey to policy)
+        )
+    }
+
+    private fun requestAlbumPreview(
+        repository: SyncRepository,
+        album: AlbumItem,
+        accountId: String?,
+        policies: Map<String, SyncConflictPolicy>
+    ) {
+        invalidatePreviewRequest()
+        val requestId = previewRequestId
+        _uiState.update {
+            it.copy(
+                isSyncing = true,
+                syncStatusText = "正在生成同步预览",
+                selectedSyncAlbum = album,
+                pendingSyncAccountId = accountId,
+                syncPreview = null,
+                conflictPolicies = policies,
+                error = null
+            )
+        }
+        previewJob = viewModelScope.launch {
+            val preview = repository.previewAlbumSync(album, accountId, policies)
+            if (requestId != previewRequestId) return@launch
+            val state = _uiState.value
+            if (state.selectedSyncAlbum?.id != album.id || state.pendingSyncAccountId != accountId) {
+                return@launch
+            }
+            val resolvedPolicies = preview.conflictItems.associate { item ->
+                item.selectionKey to (policies[item.selectionKey] ?: item.policy)
+            }
             _uiState.update {
                 it.copy(
                     isSyncing = false,
-                    selectedSyncAlbum = null,
-                    syncAccounts = emptyList(),
-                    syncPreview = null,
-                    pendingSyncAccountId = null,
-                    lastSyncResult = result,
-                    error = if (result.errors.isNotEmpty()) result.errors.first() else null
+                    syncStatusText = null,
+                    syncPreview = preview,
+                    conflictPolicies = resolvedPolicies,
+                    error = null
+                )
+            }
+            previewJob = null
+        }
+    }
+
+    private fun invalidatePreviewRequest() {
+        previewRequestId++
+        previewJob?.cancel()
+        previewJob = null
+    }
+
+    fun prepareRetryPlan() {
+        val repository = syncRepository ?: return
+        val retryPlan = _uiState.value.lastSyncResult?.retryPlan ?: return
+        viewModelScope.launch {
+            if (retryPlan.isReadyToExecute()) {
+                _uiState.update { it.copy(isSyncing = true, syncStatusText = "正在重试失败项", error = null) }
+                val result = repository.executeRetryPlan(retryPlan)
+                _uiState.update { state ->
+                    state.copy(
+                        isSyncing = false,
+                        syncStatusText = null,
+                        lastSyncResult = result,
+                        error = result.errors.firstOrNull()
+                    )
+                }
+                return@launch
+            }
+            _uiState.update { it.copy(isSyncing = true, syncStatusText = "正在检查可重试项", error = null) }
+            val prepared = repository.prepareRetryPlan(retryPlan)
+            val message = if (prepared.operations.isEmpty()) {
+                "重试预检未通过，没有可安全重试的项目"
+            } else {
+                "重试预检完成，可执行重试 ${prepared.operations.size} 项"
+            }
+            _uiState.update { state ->
+                state.copy(
+                    isSyncing = false,
+                    syncStatusText = null,
+                    lastSyncResult = state.lastSyncResult?.copy(
+                        message = message,
+                        retryPlan = prepared
+                    ),
+                    error = prepared.warnings.firstOrNull()
                 )
             }
         }
     }
 
     fun onTrashRequestResult(granted: Boolean) {
-        _uiState.update { state ->
-            state.copy(
-                lastSyncResult = state.lastSyncResult?.copy(
-                    message = if (granted) "同步完成，已按系统确认移入回收站" else "同步完成，但回收站操作已取消",
-                    pendingTrashIntent = null
-                ),
-                error = if (granted) null else "回收站操作已取消"
-            )
+        val repository = syncRepository ?: return
+        viewModelScope.launch {
+            val state = _uiState.value
+            val currentRequest = state.lastSyncResult?.pendingTrashRequests?.firstOrNull()
+            val pendingOperationIds = currentRequest?.operationIds ?: state.lastSyncResult
+                ?.operationResults
+                ?.filter {
+                    it.operation.type == SyncOperationType.TRASH_LOCAL &&
+                        it.status == SyncOperationStatus.PENDING_AUTHORIZATION
+                }
+                ?.map { it.operation.id }
+                ?.toSet()
+                .orEmpty()
+            val resolution = repository.resolvePendingMediaTrash(pendingOperationIds, granted)
+            val update = state.lastSyncResult?.let {
+                SyncTrashPermissionResultHandler.applyResolution(it, resolution)
+            }
+            val hasRemainingRequests = update?.result?.pendingTrashRequests?.isNotEmpty() == true
+            if (!hasRemainingRequests) {
+                repository.resolvePendingAuthorizationLogs(state.pendingAuthorizationResolutionLogIds)
+            }
+            _uiState.update {
+                it.copy(
+                    lastSyncResult = update?.result,
+                    pendingAuthorizationResolutionLogIds = if (hasRemainingRequests) {
+                        state.pendingAuthorizationResolutionLogIds
+                    } else {
+                        emptySet()
+                    },
+                    error = update?.error
+                )
+            }
         }
     }
 

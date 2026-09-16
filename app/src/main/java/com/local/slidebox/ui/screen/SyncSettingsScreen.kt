@@ -1,36 +1,58 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package com.local.slidebox.ui.screen
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.SyncProblem
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -48,16 +70,48 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.local.slidebox.data.db.SyncLogDetailEntity
 import com.local.slidebox.data.db.SyncLogEntity
+import com.local.slidebox.data.db.SyncTrashRecordEntity
 import com.local.slidebox.data.sync.SyncAccount
 import com.local.slidebox.data.sync.SyncAccountDraft
+import com.local.slidebox.data.sync.SyncConflictPolicy
+import com.local.slidebox.data.sync.SyncConflictItem
+import com.local.slidebox.data.sync.SyncDeletionApproval
+import com.local.slidebox.data.sync.SyncDeletionItem
 import com.local.slidebox.data.sync.SyncMode
+import com.local.slidebox.data.sync.SyncPlanSummary
+import com.local.slidebox.data.sync.SyncProgress
+import com.local.slidebox.data.sync.SyncInterval
+import com.local.slidebox.data.sync.SyncScheduleSettings
+import com.local.slidebox.data.sync.SyncSafetySettings
+import com.local.slidebox.data.sync.SyncTrashRetention
+import com.local.slidebox.data.sync.SyncTrashSide
+import com.local.slidebox.data.sync.SyncTrashStatus
+import com.local.slidebox.data.sync.TrashRestoreConflictPolicy
+import com.local.slidebox.data.sync.isActiveTrash
+import com.local.slidebox.data.sync.sideValue
+import com.local.slidebox.data.sync.statusValue
+import com.local.slidebox.data.sync.formatBytes
 import com.local.slidebox.data.sync.SyncProtocol
 import com.local.slidebox.data.sync.SyncRule
-import com.local.slidebox.data.sync.SyncTarget
+import com.local.slidebox.data.sync.SyncRuleHealthChecker
 import com.local.slidebox.data.sync.SyncRunResult
+import com.local.slidebox.data.sync.SyncTarget
+import com.local.slidebox.data.sync.SyncTargetType
+import com.local.slidebox.data.sync.hasBlockingErrors
+import com.local.slidebox.data.sync.hasRetryableOperations
+import com.local.slidebox.data.sync.isReadyToExecute
+import com.local.slidebox.data.sync.toChineseSentence
+import com.local.slidebox.data.sync.toDescription
+import com.local.slidebox.data.sync.toDisplayLabel
+import com.local.slidebox.data.sync.toDisplayText
+import com.local.slidebox.data.sync.toSlashSeparatedText
 import com.local.slidebox.viewmodel.SyncSettingsUiState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -72,72 +126,210 @@ fun SyncSettingsScreen(
     onTestAccount: (SyncAccountDraft) -> Unit,
     onSaveAccount: (SyncAccountDraft) -> Unit,
     onDeleteAccount: (String) -> Unit,
-    onSaveRule: (String, SyncTarget, String, SyncMode, Boolean) -> Unit,
+    onSaveRule: (String, SyncTarget, String, SyncMode, SyncConflictPolicy, Boolean) -> Unit,
+    onSetRulesEnabled: (String, Boolean) -> Unit,
+    onDeleteRule: (String, String) -> Unit,
     onAddDirectory: (String, android.net.Uri) -> Unit,
+    onDirectoryPermissionFailure: (String) -> Unit,
     onOpenSyncChooser: (SyncTarget) -> Unit,
     onDismissSyncChooser: () -> Unit,
     onPreviewSyncTarget: (String?) -> Unit,
-    onConfirmSyncTarget: () -> Unit,
+    onConfirmSyncTarget: (SyncDeletionApproval?) -> Unit,
+    onSetConflictPolicy: (String, SyncConflictPolicy) -> Unit,
+    onCancelSync: () -> Unit,
+    onPrepareRetryPlan: () -> Unit,
+    onPrepareRetryPlanFromLog: (SyncLogEntity) -> Unit,
+    onOpenSyncLogDetails: (SyncLogEntity) -> Unit,
+    onResumePendingAuthorization: (SyncLogEntity) -> Unit,
+    onClearSyncLogDetails: () -> Unit,
     onClearSyncPreview: () -> Unit,
     onClearSyncResult: () -> Unit,
+    onSetBackgroundTwoWaySyncEnabled: (Boolean) -> Unit,
+    onSetSyncScheduleSettings: (SyncScheduleSettings) -> Unit,
+    onSetSyncSafetySettings: (SyncSafetySettings) -> Unit,
+    onReviewAllTwoWayRules: () -> Unit,
+    onRestoreTrashRecord: (String, TrashRestoreConflictPolicy) -> Unit,
+    onPurgeTrashRecord: (String) -> Unit,
+    onCleanupExpiredTrash: () -> Unit,
     onClearMessages: () -> Unit
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
+    var editingAccount by remember { mutableStateOf<SyncAccount?>(null) }
+    var isAccountDialogOpen by remember { mutableStateOf(false) }
+    var deletingAccount by remember { mutableStateOf<SyncAccount?>(null) }
+    var isTrashCenterOpen by remember { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onSetBackgroundTwoWaySyncEnabled(true)
+        }
+    }
+    val onBackgroundSyncChange: (Boolean) -> Unit = { enabled ->
+        val needsNotificationPermission = enabled &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        if (needsNotificationPermission) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            onSetBackgroundTwoWaySyncEnabled(enabled)
+        }
+    }
     val directoryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
-            onAddDirectory("", uri)
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }.onSuccess {
+                onAddDirectory("", uri)
+            }.onFailure { error ->
+                onDirectoryPermissionFailure(error.message ?: "无法保存目录访问权限，请重新选择")
+            }
         }
     }
 
     LaunchedEffect(state.message, state.error) {
         val text = state.error ?: state.message
         if (text != null) {
+            if (state.message == "账号已保存") {
+                isAccountDialogOpen = false
+                editingAccount = null
+            }
             snackbarHostState.showSnackbar(text)
             onClearMessages()
         }
     }
 
-    state.selectedSyncTarget?.takeIf { state.syncPreview == null }?.let { target ->
-        AlertDialog(
-            onDismissRequest = onDismissSyncChooser,
-            title = { Text("同步 ${target.name}") },
-            text = {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (state.syncAccounts.size > 1) {
-                        item {
-                            Button(onClick = { onPreviewSyncTarget(null) }, modifier = Modifier.fillMaxWidth()) {
-                                Text("全部账号同步")
-                            }
-                        }
-                    }
-                    items(state.syncAccounts, key = { it.id }) { account ->
-                        Button(onClick = { onPreviewSyncTarget(account.id) }, modifier = Modifier.fillMaxWidth()) {
-                            Text("使用 ${account.name}")
-                        }
-                    }
-                }
+    if (isAccountDialogOpen) {
+        AccountEditorDialog(
+            account = editingAccount,
+            isTesting = state.isTesting,
+            onDismiss = {
+                isAccountDialogOpen = false
+                editingAccount = null
             },
-            confirmButton = { TextButton(onClick = onDismissSyncChooser) { Text("取消") } }
+            onTestAccount = onTestAccount,
+            onSaveAccount = {
+                onSaveAccount(it)
+            }
+        )
+    }
+
+    deletingAccount?.let { account ->
+        AlertDialog(
+            onDismissRequest = { deletingAccount = null },
+            icon = { Icon(Icons.Default.Delete, contentDescription = null) },
+            title = { Text("删除同步账号") },
+            text = {
+                Text(
+                    "删除 ${account.name} 会同时移除它的同步规则和历史文件状态；若该账号仍有 NAS 回收项目，必须先恢复或永久清理。"
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onDeleteAccount(account.id)
+                    deletingAccount = null
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { deletingAccount = null }) { Text("取消") } }
+        )
+    }
+
+    if (isTrashCenterOpen) {
+        SyncTrashCenterDialog(
+            records = state.trashRecords,
+            isActionRunning = state.isTrashActionRunning,
+            onRestore = onRestoreTrashRecord,
+            onPurge = onPurgeTrashRecord,
+            onCleanupExpired = onCleanupExpiredTrash,
+            onDismiss = { isTrashCenterOpen = false }
+        )
+    }
+
+    state.selectedSyncTarget?.takeIf { state.syncPreview == null && !state.isSyncing }?.let { target ->
+        SyncChooserDialog(
+            target = target,
+            accounts = state.syncAccounts,
+            onDismiss = onDismissSyncChooser,
+            onPreview = onPreviewSyncTarget
         )
     }
 
     state.syncPreview?.let { preview ->
         val summary = preview.summary
+        var showConflictItems by remember(preview) { mutableStateOf(false) }
+        var deletionConfirmed by remember(preview) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = onClearSyncPreview,
-            title = { Text("确认同步") },
+            icon = { Icon(Icons.Default.Sync, contentDescription = null) },
+            title = { Text("确认同步影响") },
             text = {
-                Text(
-                    "将上传 ${summary.uploads}，下载 ${summary.downloads}，本地进回收站 ${summary.localTrash}，远程进回收站 ${summary.remoteTrash}，冲突 ${summary.conflicts}。" +
-                        if (preview.warnings.isNotEmpty()) "\n${preview.warnings.joinToString("\n")}" else ""
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SummaryChip("上传", summary.uploads)
+                        SummaryChip("下载", summary.downloads)
+                        SummaryChip("本地回收", summary.localTrash)
+                        SummaryChip("远程回收", summary.remoteTrash)
+                        SummaryChip("冲突", summary.conflicts)
+                    }
+                    if (preview.warnings.isNotEmpty()) {
+                        Text(preview.warnings.joinToString("\n"), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f))
+                    }
+                    if (preview.deletionItems.isNotEmpty()) {
+                        SyncDeletionItemsList(preview.deletionItems)
+                    }
+                    if (preview.deletionGuard.requiresConfirmation) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = deletionConfirmed,
+                                onCheckedChange = { deletionConfirmed = it }
+                            )
+                            Text(
+                                "我已检查这 ${preview.deletionGuard.deleteCount} 个回收操作，确认继续",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
+                    if (preview.conflictItems.isNotEmpty()) {
+                        SyncConflictPreviewSection(
+                            items = preview.conflictItems,
+                            selectedPolicies = state.conflictPolicies,
+                            expanded = showConflictItems,
+                            onToggle = { showConflictItems = !showConflictItems },
+                            onPolicySelected = onSetConflictPolicy
+                        )
+                    }
+                    if (preview.errors.isNotEmpty()) {
+                        Text(preview.errors.joinToString("\n"), color = MaterialTheme.colorScheme.error)
+                    }
+                }
             },
-            confirmButton = { Button(onClick = onConfirmSyncTarget) { Text("开始同步") } },
+            confirmButton = {
+                Button(
+                    enabled = !preview.hasBlockingErrors() &&
+                        (!preview.deletionGuard.requiresConfirmation || deletionConfirmed),
+                    onClick = {
+                        onConfirmSyncTarget(
+                            preview.deletionGuard.approval()
+                                .takeIf { preview.deletionGuard.requiresConfirmation && deletionConfirmed }
+                        )
+                    }
+                ) {
+                    Text(
+                        when {
+                            preview.hasBlockingErrors() -> "预检未通过"
+                            preview.deletionGuard.requiresConfirmation -> "确认删除并开始"
+                            else -> "确认并开始"
+                        }
+                    )
+                }
+            },
             dismissButton = { TextButton(onClick = onClearSyncPreview) { Text("取消") } }
         )
     }
@@ -145,9 +337,39 @@ fun SyncSettingsScreen(
     state.lastSyncResult?.let { result ->
         AlertDialog(
             onDismissRequest = onClearSyncResult,
-            title = { Text("同步结果") },
+            icon = {
+                Icon(
+                    if (result.errors.isEmpty()) Icons.Default.CheckCircle else Icons.Default.Error,
+                    contentDescription = null
+                )
+            },
+            title = {
+                Text(
+                    when {
+                        result.deletionGuard.requiresConfirmation -> "同步已暂停"
+                        result.errors.isEmpty() -> "同步完成"
+                        else -> "同步有错误"
+                    }
+                )
+            },
             text = { Text(syncRunText(result)) },
-            confirmButton = { TextButton(onClick = onClearSyncResult) { Text("确定") } }
+            confirmButton = { TextButton(onClick = onClearSyncResult) { Text("确定") } },
+            dismissButton = {
+                if (result.hasRetryableOperations()) {
+                    TextButton(onClick = onPrepareRetryPlan) {
+                        Text(if (result.retryPlan?.isReadyToExecute() == true) "执行重试" else "检查重试")
+                    }
+                }
+            }
+        )
+    }
+
+    state.selectedSyncLog?.let { log ->
+        SyncLogDetailsDialog(
+            log = log,
+            details = state.selectedSyncLogDetails,
+            onPrepareRetry = { onPrepareRetryPlanFromLog(log) },
+            onDismiss = onClearSyncLogDetails
         )
     }
 
@@ -155,56 +377,187 @@ fun SyncSettingsScreen(
         topBar = {
             TopAppBar(
                 title = { Text("同步设置") },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") } },
-                actions = { IconButton(onClick = onRefreshAlbums) { Icon(Icons.Default.Refresh, contentDescription = "刷新相册") } }
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRefreshAlbums) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新相册")
+                    }
+                }
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         if (state.isLoading) {
-            Column(Modifier.fillMaxSize().padding(padding), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                item { AccountEditor(isTesting = state.isTesting, onTestAccount = onTestAccount, onSaveAccount = onSaveAccount) }
-                if (state.isSyncing) {
-                    item { SyncStatusCard(state.syncStatusText ?: "正在同步") }
-                }
-                item { SectionTitle("已保存账号") }
-                if (state.accounts.isEmpty()) {
-                    item { Text("还没有同步账号。添加 SMB 或 FTP 账号并测试成功后才能保存。") }
-                } else {
-                    items(state.accounts, key = { it.id }) { account -> AccountCard(account, onDeleteAccount) }
-                }
-                item { SectionTitle("同步对象") }
                 item {
-                    Button(onClick = { directoryLauncher.launch(null) }) {
-                        Icon(Icons.Default.Folder, contentDescription = null)
-                        Text("添加本地目录", modifier = Modifier.padding(start = 8.dp))
-                    }
+                    SyncOverviewCard(
+                        state = state,
+                        onSetBackgroundTwoWaySyncEnabled = onBackgroundSyncChange,
+                        onSetSyncScheduleSettings = onSetSyncScheduleSettings
+                    )
                 }
-                if (state.accounts.isEmpty()) {
-                    item { Text("请先添加账号，再配置每个相册或目录的远程位置。") }
-                } else {
-                    items(state.targets, key = { it.id }) { target ->
-                        SyncTargetRulesCard(
-                            target = target,
-                            accounts = state.accounts,
-                            rules = state.rules.filter { it.targetId == target.id },
-                            onSaveRule = onSaveRule,
-                            onOpenSyncChooser = onOpenSyncChooser
+                item {
+                    SyncSafetySettingsCard(
+                        settings = state.syncSafetySettings,
+                        onChange = onSetSyncSafetySettings,
+                        activeTrashCount = state.trashRecords.count { it.isActiveTrash() },
+                        onOpenTrashCenter = { isTrashCenterOpen = true },
+                        onReviewAllTwoWayRules = onReviewAllTwoWayRules
+                    )
+                }
+                state.pendingAuthorizationLog?.let { log ->
+                    item {
+                        PendingAuthorizationCard(
+                            count = log.pendingAuthorization,
+                            onResume = { onResumePendingAuthorization(log) }
                         )
                     }
                 }
-                item { SectionTitle("最近同步") }
-                if (state.recentLogs.isEmpty()) {
-                    item { Text("还没有同步记录。") }
+                if (state.isSyncing) {
+                    item {
+                        SyncStatusCard(
+                            text = state.syncStatusText ?: "正在同步",
+                            progress = state.syncProgress,
+                            canCancel = state.syncProgress?.canCancel == true,
+                            onCancel = onCancelSync
+                        )
+                    }
+                }
+                item {
+                    SectionHeader(
+                        title = "账号",
+                        detail = "${state.accounts.size} 个远程账号",
+                        action = {
+                            Button(onClick = {
+                                editingAccount = null
+                                isAccountDialogOpen = true
+                            }) {
+                                Icon(Icons.Default.Add, contentDescription = null)
+                                Text("新增", modifier = Modifier.padding(start = 6.dp))
+                            }
+                        }
+                    )
+                }
+                if (state.accounts.isEmpty()) {
+                    item {
+                        EmptyActionCard(
+                            title = "还没有同步账号",
+                            text = "添加 SMB 或 FTP 账号，连接测试成功后才能保存。",
+                            actionText = "添加账号",
+                            onClick = {
+                                editingAccount = null
+                                isAccountDialogOpen = true
+                            }
+                        )
+                    }
                 } else {
-                    items(state.recentLogs, key = { it.id }) { log -> SyncLogCard(log) }
+                    items(state.accounts, key = { it.id }) { account ->
+                        AccountCard(
+                            account = account,
+                            rules = state.rules.filter { it.accountId == account.id },
+                            onEditAccount = {
+                                editingAccount = account
+                                isAccountDialogOpen = true
+                            },
+                            onDeleteAccount = { deletingAccount = account }
+                        )
+                    }
+                }
+                item {
+                    SectionHeader(
+                        title = "同步对象",
+                        detail = "${state.targets.size} 个相册或目录",
+                        action = {
+                            OutlinedButton(onClick = { directoryLauncher.launch(null) }) {
+                                Icon(Icons.Default.Folder, contentDescription = null)
+                                Text("添加目录", modifier = Modifier.padding(start = 6.dp))
+                            }
+                        }
+                    )
+                }
+                if (state.accounts.isEmpty()) {
+                    item {
+                        EmptyActionCard(
+                            title = "先添加账号",
+                            text = "账号准备好后，再给每个相册或本地目录配置远程路径和同步模式。",
+                            actionText = "添加账号",
+                            onClick = {
+                                editingAccount = null
+                                isAccountDialogOpen = true
+                            }
+                        )
+                    }
+                } else {
+                    val albumTargets = state.targets.filter { it.type == SyncTargetType.ALBUM }
+                    val directoryTargets = state.targets.filter { it.type == SyncTargetType.LOCAL_DIRECTORY }
+                    if (albumTargets.isNotEmpty()) {
+                        item { GroupLabel("手机相册") }
+                        items(albumTargets, key = { it.id }) { target ->
+                            SyncTargetRulesCard(
+                                target = target,
+                                accounts = state.accounts,
+                                rules = state.rules.filter { it.targetId == target.id },
+                                recentLogs = state.recentLogs.filter { it.targetId == target.id },
+                                onSaveRule = onSaveRule,
+                                onSetRulesEnabled = onSetRulesEnabled,
+                                onDeleteRule = onDeleteRule,
+                                onOpenSyncChooser = onOpenSyncChooser
+                            )
+                        }
+                    }
+                    item { GroupLabel("本地目录") }
+                    if (directoryTargets.isEmpty()) {
+                        item {
+                            EmptyActionCard(
+                                title = "还没有本地目录",
+                                text = "选择一个本地文件夹后，可以像相册一样配置远程路径。",
+                                actionText = "添加本地目录",
+                                onClick = { directoryLauncher.launch(null) }
+                            )
+                        }
+                    } else {
+                        items(directoryTargets, key = { it.id }) { target ->
+                            SyncTargetRulesCard(
+                                target = target,
+                                accounts = state.accounts,
+                                rules = state.rules.filter { it.targetId == target.id },
+                                recentLogs = state.recentLogs.filter { it.targetId == target.id },
+                                onSaveRule = onSaveRule,
+                                onSetRulesEnabled = onSetRulesEnabled,
+                                onDeleteRule = onDeleteRule,
+                                onOpenSyncChooser = onOpenSyncChooser
+                            )
+                        }
+                    }
+                }
+                item { SectionHeader(title = "最近记录", detail = "${state.recentLogs.size.coerceAtMost(50)} 条", action = null) }
+                if (state.recentLogs.isEmpty()) {
+                    item {
+                        EmptyActionCard(
+                            title = "还没有同步记录",
+                            text = "完成一次同步后，这里会显示状态、时间和传输统计。",
+                            actionText = null,
+                            onClick = {}
+                        )
+                    }
+                } else {
+                    items(state.recentLogs, key = { it.id }) { log ->
+                        SyncLogCard(
+                            log = log,
+                            onOpenDetails = { onOpenSyncLogDetails(log) }
+                        )
+                    }
                 }
             }
         }
@@ -212,22 +565,607 @@ fun SyncSettingsScreen(
 }
 
 @Composable
-private fun AccountEditor(
+private fun SyncDeletionItemsList(items: List<SyncDeletionItem>) {
+    Text("计划回收文件 ${items.size} 个", style = MaterialTheme.typography.titleSmall)
+    LazyColumn(
+        modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(
+            items = items,
+            key = { item -> "${item.ruleId}:${item.side}:${item.sourcePath}" }
+        ) { item ->
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(item.displayName, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "${trashSideLabel(item.side)} · ${item.targetName} · ${formatBytes(item.size)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                )
+                Text(
+                    item.sourcePath,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingAuthorizationCard(
+    count: Int,
+    onResume: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(Icons.Default.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("有 $count 个删除等待确认", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "将先重新检查 NAS 和手机当前状态，再打开系统回收站确认。",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Button(onClick = onResume) { Text("继续") }
+        }
+    }
+}
+
+@Composable
+private fun SyncOverviewCard(
+    state: SyncSettingsUiState,
+    onSetBackgroundTwoWaySyncEnabled: (Boolean) -> Unit,
+    onSetSyncScheduleSettings: (SyncScheduleSettings) -> Unit
+) {
+    val enabledRules = state.rules.count { it.enabled }
+    val recent = state.recentLogs.firstOrNull()
+    Card(
+        shape = RoundedCornerShape(8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(Icons.Default.Sync, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f)) {
+                    Text("远程同步控制台", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        recent?.let { "最近：${syncStatusLabel(it.status)} · ${formatSyncTime(it.createdAt)}" } ?: "配置账号和规则后即可手动同步",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OverviewMetric("账号", state.accounts.size, Modifier.weight(1f))
+                OverviewMetric("启用规则", enabledRules, Modifier.weight(1f))
+                OverviewMetric("同步对象", state.targets.size, Modifier.weight(1f))
+            }
+            HorizontalDivider()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("后台同步与备份", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "每 ${state.syncScheduleSettings.interval.displayLabel()} 在有网络时检查备份和双向规则；移动模式只支持手动执行。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+                    )
+                }
+                Switch(
+                    checked = state.backgroundTwoWaySyncEnabled,
+                    onCheckedChange = onSetBackgroundTwoWaySyncEnabled
+                )
+            }
+            if (state.backgroundTwoWaySyncEnabled) {
+                Text("检查间隔", style = MaterialTheme.typography.labelLarge)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SyncInterval.entries.forEach { interval ->
+                        FilterChip(
+                            selected = state.syncScheduleSettings.interval == interval,
+                            onClick = {
+                                onSetSyncScheduleSettings(state.syncScheduleSettings.copy(interval = interval))
+                            },
+                            label = { Text(interval.displayLabel()) }
+                        )
+                    }
+                }
+                ScheduleToggleRow(
+                    label = "仅 Wi-Fi",
+                    checked = state.syncScheduleSettings.wifiOnly,
+                    onCheckedChange = { enabled ->
+                        onSetSyncScheduleSettings(state.syncScheduleSettings.copy(wifiOnly = enabled))
+                    }
+                )
+                ScheduleToggleRow(
+                    label = "仅充电时",
+                    checked = state.syncScheduleSettings.chargingOnly,
+                    onCheckedChange = { enabled ->
+                        onSetSyncScheduleSettings(state.syncScheduleSettings.copy(chargingOnly = enabled))
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncSafetySettingsCard(
+    settings: SyncSafetySettings,
+    onChange: (SyncSafetySettings) -> Unit,
+    activeTrashCount: Int,
+    onOpenTrashCenter: () -> Unit,
+    onReviewAllTwoWayRules: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("删除保护", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "批量删除会在执行前暂停，并要求核对实际文件。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+                    )
+                }
+                Switch(
+                    checked = settings.deletionGuardEnabled,
+                    onCheckedChange = { onChange(settings.copy(deletionGuardEnabled = it)) }
+                )
+            }
+            if (settings.deletionGuardEnabled) {
+                SafetyNumberRow(
+                    label = "单次回收数量上限",
+                    value = settings.maxDeleteCount,
+                    suffix = "个",
+                    canDecrease = settings.maxDeleteCount > SyncSafetySettings.MIN_DELETE_COUNT,
+                    canIncrease = settings.maxDeleteCount < SyncSafetySettings.MAX_DELETE_COUNT,
+                    onDecrease = {
+                        onChange(settings.copy(maxDeleteCount = settings.maxDeleteCount - 5))
+                    },
+                    onIncrease = {
+                        onChange(settings.copy(maxDeleteCount = settings.maxDeleteCount + 5))
+                    }
+                )
+                SafetyNumberRow(
+                    label = "单个相册回收比例上限",
+                    value = settings.maxDeletePercent,
+                    suffix = "%",
+                    canDecrease = settings.maxDeletePercent > SyncSafetySettings.MIN_DELETE_PERCENT,
+                    canIncrease = settings.maxDeletePercent < SyncSafetySettings.MAX_DELETE_PERCENT,
+                    onDecrease = {
+                        onChange(settings.copy(maxDeletePercent = settings.maxDeletePercent - 5))
+                    },
+                    onIncrease = {
+                        onChange(settings.copy(maxDeletePercent = settings.maxDeletePercent + 5))
+                    }
+                )
+            }
+            HorizontalDivider()
+            Text("回收内容保留", style = MaterialTheme.typography.labelLarge)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SyncTrashRetention.entries.forEach { retention ->
+                    FilterChip(
+                        selected = settings.trashRetention == retention,
+                        onClick = { onChange(settings.copy(trashRetention = retention)) },
+                        label = { Text(retention.displayLabel()) }
+                    )
+                }
+            }
+            Text(
+                "NAS 和已授权本地目录会按此期限清理；Android 系统相册仍以系统回收站期限为准。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+            )
+            OutlinedButton(
+                onClick = onOpenTrashCenter,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.History, contentDescription = null)
+                Text("同步回收站 ($activeTrashCount)", modifier = Modifier.padding(start = 6.dp))
+            }
+            OutlinedButton(
+                onClick = onReviewAllTwoWayRules,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Sync, contentDescription = null)
+                Text("检查全部后台规则", modifier = Modifier.padding(start = 6.dp))
+            }
+        }
+    }
+}
+
+private enum class TrashSideFilter { ALL, LOCAL_MEDIA, LOCAL_TREE, REMOTE }
+
+@Composable
+private fun SyncTrashCenterDialog(
+    records: List<SyncTrashRecordEntity>,
+    isActionRunning: Boolean,
+    onRestore: (String, TrashRestoreConflictPolicy) -> Unit,
+    onPurge: (String) -> Unit,
+    onCleanupExpired: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var sideFilter by remember { mutableStateOf(TrashSideFilter.ALL) }
+    var showHistory by remember { mutableStateOf(false) }
+    var restoreRecord by remember { mutableStateOf<SyncTrashRecordEntity?>(null) }
+    var purgeRecord by remember { mutableStateOf<SyncTrashRecordEntity?>(null) }
+
+    restoreRecord?.let { record ->
+        var policy by remember(record.id) { mutableStateOf(TrashRestoreConflictPolicy.KEEP_BOTH) }
+        AlertDialog(
+            onDismissRequest = { restoreRecord = null },
+            title = { Text("恢复 ${record.displayName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("恢复到 ${record.originalPath}", style = MaterialTheme.typography.bodyMedium)
+                    Text("目标位置存在同名文件时", style = MaterialTheme.typography.labelLarge)
+                    TrashRestoreConflictPolicy.entries.forEach { option ->
+                        FilterChip(
+                            selected = policy == option,
+                            onClick = { policy = option },
+                            label = { Text(trashConflictPolicyLabel(option)) }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isActionRunning,
+                    onClick = {
+                        onRestore(record.id, policy)
+                        restoreRecord = null
+                    }
+                ) { Text("恢复") }
+            },
+            dismissButton = { TextButton(onClick = { restoreRecord = null }) { Text("取消") } }
+        )
+    }
+    if (restoreRecord != null) return
+
+    purgeRecord?.let { record ->
+        AlertDialog(
+            onDismissRequest = { purgeRecord = null },
+            title = { Text("永久清理 ${record.displayName}") },
+            text = { Text("清理后无法通过 Slidebox 恢复。此操作只会删除已登记的回收副本。") },
+            confirmButton = {
+                Button(
+                    enabled = !isActionRunning,
+                    onClick = {
+                        onPurge(record.id)
+                        purgeRecord = null
+                    }
+                ) { Text("永久清理") }
+            },
+            dismissButton = { TextButton(onClick = { purgeRecord = null }) { Text("取消") } }
+        )
+    }
+    if (purgeRecord != null) return
+
+    val filtered = records.filter { record ->
+        val sideMatches = when (sideFilter) {
+            TrashSideFilter.ALL -> true
+            TrashSideFilter.LOCAL_MEDIA -> record.sideValue() == SyncTrashSide.LOCAL_MEDIA
+            TrashSideFilter.LOCAL_TREE -> record.sideValue() == SyncTrashSide.LOCAL_TREE
+            TrashSideFilter.REMOTE -> record.sideValue() == SyncTrashSide.REMOTE
+        }
+        val statusMatches = if (showHistory) !record.isActiveTrash() else record.isActiveTrash()
+        sideMatches && statusMatches
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("同步回收站") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    TrashSideFilter.entries.forEach { filter ->
+                        FilterChip(
+                            selected = sideFilter == filter,
+                            onClick = { sideFilter = filter },
+                            label = { Text(trashSideFilterLabel(filter)) }
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !showHistory,
+                        onClick = { showHistory = false },
+                        label = { Text("待处理 ${records.count { it.isActiveTrash() }}") }
+                    )
+                    FilterChip(
+                        selected = showHistory,
+                        onClick = { showHistory = true },
+                        label = { Text("历史") }
+                    )
+                }
+                if (filtered.isEmpty()) {
+                    Text(
+                        if (showHistory) "还没有恢复或清理历史。" else "当前没有符合条件的回收项目。",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 460.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(filtered, key = { it.id }) { record ->
+                            SyncTrashRecordRow(
+                                record = record,
+                                isActionRunning = isActionRunning,
+                                onRestore = { restoreRecord = record },
+                                onPurge = { purgeRecord = record }
+                            )
+                            HorizontalDivider()
+                        }
+                    }
+                }
+                if (!showHistory) {
+                    TextButton(
+                        enabled = !isActionRunning,
+                        onClick = onCleanupExpired
+                    ) { Text("立即清理已到期项目") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+    )
+}
+
+@Composable
+private fun SyncTrashRecordRow(
+    record: SyncTrashRecordEntity,
+    isActionRunning: Boolean,
+    onRestore: () -> Unit,
+    onPurge: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                record.displayName,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            AssistChip(onClick = {}, label = { Text(trashStatusLabel(record.statusValue())) })
+        }
+        Text(
+            "${trashSideLabel(record.sideValue())} · ${record.targetName}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+        )
+        Text(
+            record.originalPath,
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        val lifecycleText = buildString {
+            record.trashedAt?.let { trashedAt -> append("回收于 ${formatSyncTime(trashedAt)}") }
+            if (record.sideValue() == SyncTrashSide.LOCAL_MEDIA) {
+                if (isNotEmpty()) append(" · ")
+                append("到期时间由 Android 管理")
+            } else {
+                record.expiresAt?.let { expiresAt ->
+                    if (isNotEmpty()) append(" · ")
+                    append("预计 ${formatSyncTime(expiresAt)} 清理")
+                }
+            }
+        }
+        if (lifecycleText.isNotBlank()) {
+            Text(
+                lifecycleText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f)
+            )
+        }
+        record.lastError?.takeIf { it.isNotBlank() }?.let { error ->
+            Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+        if (
+            record.statusValue() == SyncTrashStatus.AVAILABLE ||
+            record.statusValue() == SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(enabled = !isActionRunning, onClick = onRestore) {
+                    Text(
+                        if (record.statusValue() == SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION) {
+                            "重新核验"
+                        } else {
+                            "恢复"
+                        }
+                    )
+                }
+                if (
+                    record.statusValue() == SyncTrashStatus.AVAILABLE &&
+                    record.sideValue() != SyncTrashSide.LOCAL_MEDIA
+                ) {
+                    TextButton(enabled = !isActionRunning, onClick = onPurge) { Text("永久清理") }
+                }
+            }
+        }
+    }
+}
+
+private fun trashSideFilterLabel(filter: TrashSideFilter): String = when (filter) {
+    TrashSideFilter.ALL -> "全部"
+    TrashSideFilter.LOCAL_MEDIA -> "手机"
+    TrashSideFilter.LOCAL_TREE -> "本地目录"
+    TrashSideFilter.REMOTE -> "NAS"
+}
+
+private fun trashSideLabel(side: SyncTrashSide?): String = when (side) {
+    SyncTrashSide.LOCAL_MEDIA -> "手机系统回收站"
+    SyncTrashSide.LOCAL_TREE -> "本地目录回收站"
+    SyncTrashSide.REMOTE -> "NAS 回收站"
+    null -> "未知位置"
+}
+
+private fun trashStatusLabel(status: SyncTrashStatus?): String = when (status) {
+    SyncTrashStatus.MOVING -> "移动中"
+    SyncTrashStatus.PENDING_AUTHORIZATION -> "待授权"
+    SyncTrashStatus.AVAILABLE -> "可恢复"
+    SyncTrashStatus.RESTORING -> "恢复中"
+    SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION -> "等待恢复授权"
+    SyncTrashStatus.PURGING -> "清理中"
+    SyncTrashStatus.RESTORED -> "已恢复"
+    SyncTrashStatus.PURGED -> "已清理"
+    SyncTrashStatus.CANCELLED -> "已取消"
+    SyncTrashStatus.MISSING -> "文件缺失"
+    SyncTrashStatus.FAILED -> "失败"
+    null -> "未知"
+}
+
+private fun trashConflictPolicyLabel(policy: TrashRestoreConflictPolicy): String = when (policy) {
+    TrashRestoreConflictPolicy.KEEP_BOTH -> "保留两份"
+    TrashRestoreConflictPolicy.REPLACE -> "覆盖现有文件"
+    TrashRestoreConflictPolicy.SKIP -> "跳过恢复"
+}
+
+@Composable
+private fun SafetyNumberRow(
+    label: String,
+    value: Int,
+    suffix: String,
+    canDecrease: Boolean,
+    canIncrease: Boolean,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        IconButton(onClick = onDecrease, enabled = canDecrease) {
+            Icon(Icons.Default.Remove, contentDescription = "减少$label")
+        }
+        Text("$value$suffix", style = MaterialTheme.typography.titleSmall)
+        IconButton(onClick = onIncrease, enabled = canIncrease) {
+            Icon(Icons.Default.Add, contentDescription = "增加$label")
+        }
+    }
+}
+
+@Composable
+private fun ScheduleToggleRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun SyncInterval.displayLabel(): String = when (this) {
+    SyncInterval.EVERY_15_MINUTES -> "15 分钟"
+    SyncInterval.EVERY_30_MINUTES -> "30 分钟"
+    SyncInterval.EVERY_HOUR -> "1 小时"
+    SyncInterval.EVERY_6_HOURS -> "6 小时"
+}
+
+@Composable
+private fun OverviewMetric(label: String, value: Int, modifier: Modifier = Modifier) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(value.toString(), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String, detail: String, action: (@Composable () -> Unit)?) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
+        }
+        action?.invoke()
+    }
+}
+
+@Composable
+private fun GroupLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(top = 4.dp)
+    )
+}
+
+@Composable
+private fun EmptyActionCard(title: String, text: String, actionText: String?, onClick: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f))
+            }
+            if (actionText != null) {
+                TextButton(onClick = onClick) { Text(actionText) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountEditorDialog(
+    account: SyncAccount?,
     isTesting: Boolean,
+    onDismiss: () -> Unit,
     onTestAccount: (SyncAccountDraft) -> Unit,
     onSaveAccount: (SyncAccountDraft) -> Unit
 ) {
-    var protocol by remember { mutableStateOf(SyncProtocol.SMB) }
-    var name by remember { mutableStateOf("") }
-    var host by remember { mutableStateOf("") }
-    var port by remember { mutableStateOf("445") }
-    var share by remember { mutableStateOf("") }
-    var domain by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var remoteRoot by remember { mutableStateOf("/") }
+    var protocol by remember(account?.id) { mutableStateOf(account?.protocol ?: SyncProtocol.SMB) }
+    var name by remember(account?.id) { mutableStateOf(account?.name.orEmpty()) }
+    var host by remember(account?.id) { mutableStateOf(account?.host.orEmpty()) }
+    var port by remember(account?.id) { mutableStateOf((account?.port ?: 445).toString()) }
+    var share by remember(account?.id) { mutableStateOf(account?.share.orEmpty()) }
+    var domain by remember(account?.id) { mutableStateOf(account?.domain.orEmpty()) }
+    var username by remember(account?.id) { mutableStateOf(account?.username.orEmpty()) }
+    var password by remember(account?.id) { mutableStateOf(account?.password.orEmpty()) }
+    var remoteRoot by remember(account?.id) { mutableStateOf(account?.defaultRemoteRoot ?: "/") }
 
     fun draft() = SyncAccountDraft(
+        id = account?.id,
         name = name,
         protocol = protocol,
         host = host,
@@ -239,40 +1177,94 @@ private fun AccountEditor(
         defaultRemoteRoot = remoteRoot
     )
 
-    Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("添加同步账号", style = MaterialTheme.typography.titleMedium)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (account == null) "新增同步账号" else "编辑同步账号") },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = protocol == SyncProtocol.SMB,
+                            onClick = {
+                                protocol = SyncProtocol.SMB
+                                if (port.isBlank() || port == "21") port = "445"
+                            },
+                            label = { Text("SMB") }
+                        )
+                        FilterChip(
+                            selected = protocol == SyncProtocol.FTP,
+                            onClick = {
+                                protocol = SyncProtocol.FTP
+                                if (port.isBlank() || port == "445") port = "21"
+                            },
+                            label = { Text("FTP") }
+                        )
+                    }
+                }
+                if (protocol == SyncProtocol.FTP) {
+                    item {
+                        Text(
+                            "当前 FTP 连接未加密，账号密码和文件内容可能被网络中的其他设备看到。仅建议在可信局域网使用。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+                item { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("账号名称") }, modifier = Modifier.fillMaxWidth()) }
+                item { OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("服务器地址") }, modifier = Modifier.fillMaxWidth()) }
+                item { OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("端口") }, modifier = Modifier.fillMaxWidth()) }
+                if (protocol == SyncProtocol.SMB) {
+                    item { OutlinedTextField(value = share, onValueChange = { share = it }, label = { Text("共享名") }, modifier = Modifier.fillMaxWidth()) }
+                    item { OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("域名，可选") }, modifier = Modifier.fillMaxWidth()) }
+                }
+                item { OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("用户名") }, modifier = Modifier.fillMaxWidth()) }
+                item {
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("密码") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                item { OutlinedTextField(value = remoteRoot, onValueChange = { remoteRoot = it }, label = { Text("默认远程目录") }, modifier = Modifier.fillMaxWidth()) }
+            }
+        },
+        confirmButton = {
+            Button(enabled = !isTesting, onClick = { onSaveAccount(draft()) }) {
+                Text(if (isTesting) "测试中" else "测试并保存")
+            }
+        },
+        dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = protocol == SyncProtocol.SMB, onClick = { protocol = SyncProtocol.SMB; port = "445" }, label = { Text("SMB") })
-                FilterChip(selected = protocol == SyncProtocol.FTP, onClick = { protocol = SyncProtocol.FTP; port = "21" }, label = { Text("FTP") })
-            }
-            OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("账号名称") }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("服务器地址") }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("端口") }, modifier = Modifier.fillMaxWidth())
-            if (protocol == SyncProtocol.SMB) {
-                OutlinedTextField(value = share, onValueChange = { share = it }, label = { Text("共享名") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("域名，可选") }, modifier = Modifier.fillMaxWidth())
-            }
-            OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("用户名") }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("密码") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = remoteRoot, onValueChange = { remoteRoot = it }, label = { Text("默认远程目录") }, modifier = Modifier.fillMaxWidth())
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(enabled = !isTesting, onClick = { onTestAccount(draft()) }) { Text(if (isTesting) "测试中" else "测试连接") }
-                Button(enabled = !isTesting, onClick = { onSaveAccount(draft()) }) { Text("测试并保存") }
+                TextButton(enabled = !isTesting, onClick = { onTestAccount(draft()) }) { Text("测试连接") }
+                TextButton(onClick = onDismiss) { Text("取消") }
             }
         }
-    }
+    )
 }
 
 @Composable
-private fun AccountCard(account: SyncAccount, onDeleteAccount: (String) -> Unit) {
-    Card(shape = RoundedCornerShape(12.dp)) {
-        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(account.name, style = MaterialTheme.typography.titleMedium)
-                Text("${account.protocol} ${account.host}:${account.port}", style = MaterialTheme.typography.bodySmall)
+private fun AccountCard(
+    account: SyncAccount,
+    rules: List<SyncRule>,
+    onEditAccount: () -> Unit,
+    onDeleteAccount: () -> Unit
+) {
+    val enabledRules = rules.count { it.enabled }
+    Card(shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(account.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    AssistChip(onClick = {}, label = { Text(account.protocol.name) })
+                }
+                Text("${account.host}:${account.port}", style = MaterialTheme.typography.bodySmall)
+                Text("$enabledRules 个启用规则", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
             }
-            TextButton(onClick = { onDeleteAccount(account.id) }) { Text("删除") }
+            IconButton(onClick = onEditAccount) { Icon(Icons.Default.Edit, contentDescription = "编辑账号") }
+            IconButton(onClick = onDeleteAccount) { Icon(Icons.Default.Delete, contentDescription = "删除账号") }
         }
     }
 }
@@ -282,20 +1274,88 @@ private fun SyncTargetRulesCard(
     target: SyncTarget,
     accounts: List<SyncAccount>,
     rules: List<SyncRule>,
-    onSaveRule: (String, SyncTarget, String, SyncMode, Boolean) -> Unit,
+    recentLogs: List<SyncLogEntity>,
+    onSaveRule: (String, SyncTarget, String, SyncMode, SyncConflictPolicy, Boolean) -> Unit,
+    onSetRulesEnabled: (String, Boolean) -> Unit,
+    onDeleteRule: (String, String) -> Unit,
     onOpenSyncChooser: (SyncTarget) -> Unit
 ) {
-    Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+    var expanded by remember(target.id) { mutableStateOf(false) }
+    val enabledRules = rules.count { it.enabled }
+    val lastLog = recentLogs.firstOrNull()
+    Card(shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(target.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                IconButton(onClick = { onOpenSyncChooser(target) }) {
-                    Icon(Icons.Default.Sync, contentDescription = "同步")
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(
+                    if (target.type == SyncTargetType.ALBUM) Icons.Default.PhotoLibrary else Icons.Default.Folder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(target.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        buildString {
+                            append("$enabledRules/${accounts.size} 个账号已启用")
+                            if (lastLog != null) append(" · 最近 ${syncStatusLabel(lastLog.status)} ${formatSyncTime(lastLog.createdAt)}")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                ElevatedButton(enabled = enabledRules > 0, onClick = { onOpenSyncChooser(target) }) {
+                    Icon(Icons.Default.Sync, contentDescription = null)
+                    Text("同步", modifier = Modifier.padding(start = 6.dp))
+                }
+                IconButton(onClick = { expanded = !expanded }) {
+                    Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = if (expanded) "收起规则" else "展开规则")
                 }
             }
-            accounts.forEach { account ->
-                val rule = rules.firstOrNull { it.accountId == account.id }
-                AccountRuleRow(account, target, rule, onSaveRule)
+            if (rules.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        enabled = rules.any { !it.enabled },
+                        onClick = { onSetRulesEnabled(target.id, true) },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("全部启用") }
+                    OutlinedButton(
+                        enabled = rules.any { it.enabled },
+                        onClick = { onSetRulesEnabled(target.id, false) },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("全部暂停") }
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (rules.isEmpty()) {
+                    AssistChip(onClick = {}, label = { Text("未配置规则") })
+                } else {
+                    rules.sortedBy { it.targetName }.forEach { rule ->
+                        AssistChip(
+                            onClick = {},
+                            label = {
+                                Text(buildString {
+                                    append(accountName(accounts, rule.accountId))
+                                    append(" · ")
+                                    append(modeLabel(rule.mode))
+                                    if (rule.mode == SyncMode.TWO_WAY) append(" · ${rule.conflictPolicy.toDisplayLabel()}")
+                                    if (!rule.enabled) append(" · 停用")
+                                })
+                            }
+                        )
+                    }
+                }
+            }
+            if (expanded) {
+                HorizontalDivider()
+                accounts.forEachIndexed { index, account ->
+                    val rule = rules.firstOrNull { it.accountId == account.id }
+                    AccountRuleRow(account, target, rule, onSaveRule, onDeleteRule)
+                    if (index != accounts.lastIndex) HorizontalDivider()
+                }
             }
         }
     }
@@ -306,77 +1366,484 @@ private fun AccountRuleRow(
     account: SyncAccount,
     target: SyncTarget,
     rule: SyncRule?,
-    onSaveRule: (String, SyncTarget, String, SyncMode, Boolean) -> Unit
+    onSaveRule: (String, SyncTarget, String, SyncMode, SyncConflictPolicy, Boolean) -> Unit,
+    onDeleteRule: (String, String) -> Unit
 ) {
     var enabled by remember(rule?.id, account.id, target.id) { mutableStateOf(rule?.enabled ?: false) }
-    var remotePath by remember(rule?.id, account.id, target.id) { mutableStateOf(rule?.remotePath ?: account.defaultRemoteRoot?.trimEnd('/')?.plus("/${target.name}") ?: "/${target.name}") }
-    var mode by remember(rule?.id, account.id, target.id) { mutableStateOf(rule?.mode ?: SyncMode.PHONE_TO_REMOTE_MOVE) }
+    var remotePath by remember(rule?.id, account.id, target.id) {
+        mutableStateOf(rule?.remotePath ?: account.defaultRemoteRoot?.trimEnd('/')?.plus("/${target.name}") ?: "/${target.name}")
+    }
+    var mode by remember(rule?.id, account.id, target.id) { mutableStateOf(rule?.mode ?: SyncMode.PHONE_TO_REMOTE_BACKUP) }
+    var conflictPolicy by remember(rule?.id, account.id, target.id) {
+        mutableStateOf(rule?.conflictPolicy ?: SyncConflictPolicy.KEEP_BOTH)
+    }
+    var showDeleteConfirmation by remember(rule?.id, account.id, target.id) { mutableStateOf(false) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(account.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+    if (showDeleteConfirmation && rule != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmation = false },
+            icon = { Icon(Icons.Default.Delete, contentDescription = null) },
+            title = { Text("删除同步规则") },
+            text = { Text("删除 ${account.name} 与 ${target.name} 的规则？已有同步快照也会一并清理。") },
+            confirmButton = {
+                Button(onClick = {
+                    showDeleteConfirmation = false
+                    onDeleteRule(account.id, target.id)
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { showDeleteConfirmation = false }) { Text("取消") } }
+        )
+    }
+
+    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(account.name, style = MaterialTheme.typography.titleSmall)
+                Text("${account.protocol.name} · 建议路径 ${account.defaultRemoteRoot ?: "/"}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f))
+            }
             Switch(checked = enabled, onCheckedChange = { enabled = it })
         }
-        OutlinedTextField(value = remotePath, onValueChange = { remotePath = it }, label = { Text("远程目录") }, modifier = Modifier.fillMaxWidth())
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = mode == SyncMode.PHONE_TO_REMOTE_MOVE, onClick = { mode = SyncMode.PHONE_TO_REMOTE_MOVE }, label = { Text("手机到NAS") })
-            FilterChip(selected = mode == SyncMode.REMOTE_TO_PHONE_MOVE, onClick = { mode = SyncMode.REMOTE_TO_PHONE_MOVE }, label = { Text("NAS到手机") })
-            FilterChip(selected = mode == SyncMode.TWO_WAY, onClick = { mode = SyncMode.TWO_WAY }, label = { Text("双向") })
+        OutlinedTextField(
+            value = remotePath,
+            onValueChange = { remotePath = it },
+            label = { Text("远程目录或路径模板") },
+            supportingText = { Text("可用 {album}、{account}、{date}，例如 /Backup/{account}/{album}/{date}") },
+            modifier = Modifier.fillMaxWidth()
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = mode == SyncMode.PHONE_TO_REMOTE_BACKUP, onClick = { mode = SyncMode.PHONE_TO_REMOTE_BACKUP }, label = { Text("备份到 NAS") })
+            FilterChip(selected = mode == SyncMode.REMOTE_TO_PHONE_BACKUP, onClick = { mode = SyncMode.REMOTE_TO_PHONE_BACKUP }, label = { Text("备份到手机") })
+            FilterChip(selected = mode == SyncMode.PHONE_TO_REMOTE_MOVE, onClick = { mode = SyncMode.PHONE_TO_REMOTE_MOVE }, label = { Text("移动到 NAS") })
+            FilterChip(selected = mode == SyncMode.REMOTE_TO_PHONE_MOVE, onClick = { mode = SyncMode.REMOTE_TO_PHONE_MOVE }, label = { Text("移动到手机") })
+            FilterChip(selected = mode == SyncMode.TWO_WAY, onClick = { mode = SyncMode.TWO_WAY }, label = { Text("双向同步") })
         }
-        Button(onClick = { onSaveRule(account.id, target, remotePath, mode, enabled) }) { Text("保存此账号规则") }
-        Spacer(Modifier.height(4.dp))
-    }
-}
-
-@Composable
-private fun SectionTitle(text: String) {
-    Text(text, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 8.dp))
-}
-
-@Composable
-private fun SyncStatusCard(text: String) {
-    Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            CircularProgressIndicator()
-            Column {
-                Text(text, style = MaterialTheme.typography.titleSmall)
-                Text("完成后会写入最近同步记录", style = MaterialTheme.typography.bodySmall)
+        if (mode == SyncMode.TWO_WAY) {
+            Text("冲突处理", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SyncConflictPolicy.entries.forEach { policy ->
+                    FilterChip(
+                        selected = conflictPolicy == policy,
+                        onClick = { conflictPolicy = policy },
+                        label = { Text(policy.toDisplayLabel()) }
+                    )
+                }
+            }
+            Text(
+                conflictPolicy.toDescription(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+            )
+        }
+        rule?.let { savedRule ->
+            val health = SyncRuleHealthChecker.check(savedRule, account.name)
+            if (health.errors.isNotEmpty() || health.warnings.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    health.errors.forEach { error ->
+                        Text(
+                            "阻断：${error.message}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    health.warnings.forEach { warning ->
+                        Text(
+                            "提示：$warning",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                        )
+                    }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { onSaveRule(account.id, target, remotePath, mode, conflictPolicy, enabled) }) {
+                Text("保存规则")
+            }
+            if (rule != null) {
+                OutlinedButton(onClick = { showDeleteConfirmation = true }) {
+                    Icon(Icons.Default.Delete, contentDescription = null)
+                    Text("删除", modifier = Modifier.padding(start = 4.dp))
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SyncLogCard(log: SyncLogEntity) {
-    Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Icon(Icons.Default.History, contentDescription = null)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(syncStatusLabel(log.status), style = MaterialTheme.typography.titleSmall)
+private fun SyncChooserDialog(
+    target: SyncTarget,
+    accounts: List<SyncAccount>,
+    onDismiss: () -> Unit,
+    onPreview: (String?) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Sync, contentDescription = null) },
+        title = { Text("同步 ${target.name}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (accounts.size > 1) {
+                    Button(onClick = { onPreview(null) }, modifier = Modifier.fillMaxWidth()) { Text("全部账号同步") }
+                }
+                accounts.forEach { account ->
+                    OutlinedButton(onClick = { onPreview(account.id) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("使用 ${account.name}")
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun SummaryChip(label: String, value: Int) {
+    AssistChip(onClick = {}, label = { Text("$label $value") })
+}
+
+@Composable
+private fun SyncConflictPreviewSection(
+    items: List<SyncConflictItem>,
+    selectedPolicies: Map<String, SyncConflictPolicy>,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onPolicySelected: (String, SyncConflictPolicy) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("冲突文件 ${items.size} 个", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "上传 ${log.uploads} / 下载 ${log.downloads} / 本地回收 ${log.localTrash} / 远程回收 ${log.remoteTrash} / 冲突 ${log.conflicts}",
+                    "可为本次同步逐个选择处理方式；未修改的文件使用规则默认策略。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+                )
+            }
+            TextButton(onClick = onToggle) {
+                Icon(
+                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "收起冲突文件" else "展开冲突文件"
+                )
+                Text(if (expanded) "收起" else "查看", modifier = Modifier.padding(start = 4.dp))
+            }
+        }
+        if (expanded) {
+            LazyColumn(
+                modifier = Modifier.heightIn(max = 260.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(
+                    items = items.take(MAX_CONFLICT_ITEMS_IN_PREVIEW),
+                    key = { "${it.ruleId}:${it.relativePath ?: it.displayName}" }
+                ) { item ->
+                    SyncConflictPreviewRow(
+                        item = item,
+                        selectedPolicy = selectedPolicies[item.selectionKey] ?: item.policy,
+                        onPolicySelected = { policy -> onPolicySelected(item.selectionKey, policy) }
+                    )
+                }
+            }
+            if (items.size > MAX_CONFLICT_ITEMS_IN_PREVIEW) {
+                Text(
+                    "还有 ${items.size - MAX_CONFLICT_ITEMS_IN_PREVIEW} 个冲突文件未展开。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncConflictPreviewRow(
+    item: SyncConflictItem,
+    selectedPolicy: SyncConflictPolicy,
+    onPolicySelected: (SyncConflictPolicy) -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                item.displayName,
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            AssistChip(onClick = {}, label = { Text(selectedPolicy.toDisplayLabel()) })
+        }
+        item.relativePath?.takeIf { it.isNotBlank() && it != item.displayName }?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            selectedPolicy.toDescription(),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SyncConflictPolicy.entries.forEach { policy ->
+                FilterChip(
+                    selected = selectedPolicy == policy,
+                    onClick = { onPolicySelected(policy) },
+                    label = { Text(policy.toDisplayLabel()) }
+                )
+            }
+        }
+    }
+}
+
+private const val MAX_CONFLICT_ITEMS_IN_PREVIEW = 50
+
+@Composable
+private fun SyncStatusCard(
+    text: String,
+    progress: SyncProgress?,
+    canCancel: Boolean,
+    onCancel: () -> Unit
+) {
+    Card(shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CircularProgressIndicator()
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(text, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    progress?.currentFileName?.takeIf { it.isNotBlank() }?.let { fileName ->
+                        Text(fileName, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (canCancel) {
+                    TextButton(onClick = onCancel) { Text("取消") }
+                }
+            }
+            progress?.let { state ->
+                val fraction = if (state.totalOps > 0) {
+                    (state.completedOps.toFloat() / state.totalOps).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    buildString {
+                        if (state.totalOps > 0) append("操作 ${state.completedOps}/${state.totalOps}")
+                        if (state.totalBytes > 0) {
+                            if (isNotEmpty()) append(" · ")
+                            append("数据 ${formatBytes(state.completedBytes)}/${formatBytes(state.totalBytes)}")
+                        }
+                    }.ifBlank { "正在准备操作" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncLogCard(log: SyncLogEntity, onOpenDetails: () -> Unit) {
+    val message = log.message?.takeIf { it.isNotBlank() }
+    var expanded by remember(log.id) { mutableStateOf(false) }
+    val canExpand = message?.contains('\n') == true || (message?.length ?: 0) > 96
+    Card(shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(if (log.status == "COMPLETED") Icons.Default.History else Icons.Default.SyncProblem, contentDescription = null)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(syncStatusLabel(log.status), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                    Text(formatSyncTime(log.createdAt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
+                }
+                Text(
+                    SyncPlanSummary(
+                        uploads = log.uploads,
+                        downloads = log.downloads,
+                        localTrash = log.localTrash,
+                        remoteTrash = log.remoteTrash,
+                        deletes = log.deletes,
+                        conflicts = log.conflicts,
+                        skipped = log.skipped,
+                        pendingAuthorization = log.pendingAuthorization
+                    ).toSlashSeparatedText(),
                     style = MaterialTheme.typography.bodySmall
                 )
-                log.message?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                message?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                        maxLines = if (expanded) Int.MAX_VALUE else 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (canExpand) {
+                        TextButton(onClick = { expanded = !expanded }) {
+                            Icon(
+                                if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null
+                            )
+                            Text(if (expanded) "收起明细" else "查看明细", modifier = Modifier.padding(start = 4.dp))
+                        }
+                    }
+                }
+                TextButton(onClick = onOpenDetails) {
+                    Icon(Icons.Default.History, contentDescription = null)
+                    Text("文件明细", modifier = Modifier.padding(start = 4.dp))
+                }
             }
-            Text(formatSyncTime(log.createdAt), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun SyncLogDetailsDialog(
+    log: SyncLogEntity,
+    details: List<SyncLogDetailEntity>,
+    onPrepareRetry: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var conflictsOnly by remember(log.id) { mutableStateOf(false) }
+    val conflictCount = details.count { it.operationType == "CONFLICT_COPY" }
+    val visibleDetails = if (conflictsOnly) {
+        details.filter { it.operationType == "CONFLICT_COPY" }
+    } else {
+        details
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.History, contentDescription = null) },
+        title = { Text("${syncStatusLabel(log.status)}明细") },
+        text = {
+            if (details.isEmpty()) {
+                Text("这条记录没有文件级失败、跳过、待授权或冲突明细。")
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (conflictCount > 0) {
+                        FilterChip(
+                            selected = conflictsOnly,
+                            onClick = { conflictsOnly = !conflictsOnly },
+                            label = { Text(if (conflictsOnly) "显示全部明细" else "仅看冲突文件 $conflictCount") }
+                        )
+                    }
+                    if (visibleDetails.isEmpty()) {
+                        Text("没有符合当前筛选条件的文件。")
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 420.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(visibleDetails, key = { it.id }) { detail ->
+                                SyncLogDetailRow(detail)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (details.isNotEmpty()) {
+                TextButton(onClick = onPrepareRetry) { Text("检查重试") }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+    )
+}
+
+@Composable
+private fun SyncLogDetailRow(detail: SyncLogDetailEntity) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+            if (detail.operationType == "CONFLICT_COPY") {
+                "冲突 · ${detail.displayName} · ${syncDetailStatusLabel(detail.status)}"
+            } else {
+                "${syncDetailStatusLabel(detail.status)} · ${detail.displayName}"
+            },
+            style = MaterialTheme.typography.titleSmall
+        )
+        Text(
+            listOf(detail.targetName, detail.accountName ?: detail.accountId, syncDetailOperationLabel(detail.operationType))
+                .filter { it.isNotBlank() }
+                .joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+        )
+        detail.message?.takeIf { it.isNotBlank() }?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+        if (detail.operationType == "CONFLICT_COPY") {
+            Text(
+                "手机和 NAS 在上次快照之后都发生了变化；本次结果按该同步规则的冲突策略执行。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+            )
+        }
+        listOfNotNull(
+            detail.sourcePath?.takeIf { it.isNotBlank() }?.let { "源：$it" },
+            detail.destinationPath?.takeIf { it.isNotBlank() }?.let { "目标：$it" }
+        ).takeIf { it.isNotEmpty() }?.let { paths ->
+            Text(
+                paths.joinToString("\n"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
 
 private fun syncRunText(result: SyncRunResult): String {
-    val summary = result.summary
-    val base = result.message ?: "同步完成"
-    val counts = "上传 ${summary.uploads}，下载 ${summary.downloads}，本地进回收站 ${summary.localTrash}，远程进回收站 ${summary.remoteTrash}，冲突 ${summary.conflicts}。"
-    val errors = if (result.errors.isEmpty()) "" else "\n${result.errors.joinToString("\n")}"
-    return "$base\n$counts$errors"
+    return result.toDisplayText()
 }
 
 private fun syncStatusLabel(status: String): String = when (status) {
     "COMPLETED" -> "同步完成"
     "FAILED" -> "同步失败"
+    "AWAITING_DELETION_APPROVAL" -> "等待删除确认"
     "RUNNING" -> "同步中"
     else -> status
 }
+
+private fun syncDetailStatusLabel(status: String): String = when (status) {
+    "FAILED" -> "失败"
+    "SKIPPED" -> "未执行"
+    "CANCELLED" -> "已取消"
+    "PENDING_AUTHORIZATION" -> "待授权"
+    "SUCCESS" -> "成功"
+    else -> status
+}
+
+private fun syncDetailOperationLabel(operationType: String): String = when (operationType) {
+    "UPLOAD_LOCAL_TO_REMOTE" -> "上传"
+    "DOWNLOAD_REMOTE_TO_LOCAL" -> "下载"
+    "TRASH_LOCAL" -> "本地回收"
+    "TRASH_REMOTE" -> "远程回收"
+    "WRITE_SNAPSHOT" -> "写入快照"
+    "CONFLICT_COPY" -> "冲突副本"
+    else -> operationType
+}
+
+private fun modeLabel(mode: SyncMode): String = when (mode) {
+    SyncMode.PHONE_TO_REMOTE_BACKUP -> "备份到 NAS"
+    SyncMode.REMOTE_TO_PHONE_BACKUP -> "备份到手机"
+    SyncMode.PHONE_TO_REMOTE_MOVE -> "移动到 NAS"
+    SyncMode.REMOTE_TO_PHONE_MOVE -> "移动到手机"
+    SyncMode.TWO_WAY -> "双向同步"
+}
+
+private fun accountName(accounts: List<SyncAccount>, accountId: String): String =
+    accounts.firstOrNull { it.id == accountId }?.name ?: "未知账号"
 
 private fun formatSyncTime(timestamp: Long): String = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(timestamp))

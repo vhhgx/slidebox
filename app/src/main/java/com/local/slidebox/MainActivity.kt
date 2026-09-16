@@ -3,6 +3,7 @@ package com.local.slidebox
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.IntentSender
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -11,26 +12,29 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.local.slidebox.ui.navigation.AppNavGraph
 import com.local.slidebox.ui.theme.PhotoSorterTheme
 import com.local.slidebox.util.PermissionHelper
+import com.local.slidebox.util.PhotoReadAccess
 
 val LocalAppContainer = staticCompositionLocalOf<PhotoSorterApp> {
     error("PhotoSorterApp is not available")
 }
 
 class MainActivity : ComponentActivity() {
-    private var hasPhotoPermission by mutableStateOf(false)
+    private var photoReadAccess by mutableStateOf(PhotoReadAccess.NONE)
     private var onPhotoPermissionChanged: ((Boolean) -> Unit)? = null
     private var onScopedStorageResult: ((Boolean) -> Unit)? = null
+    private var syncSettingsRequestId by mutableLongStateOf(0L)
 
     private val readPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasPhotoPermission = granted
-        onPhotoPermissionChanged?.invoke(granted)
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        photoReadAccess = PermissionHelper.photoReadAccess(this)
+        onPhotoPermissionChanged?.invoke(photoReadAccess == PhotoReadAccess.FULL)
     }
 
     private val scopedStorageLauncher = registerForActivityResult(
@@ -39,22 +43,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        hasPhotoPermission = PermissionHelper.hasPhotoReadPermission(this)
+        photoReadAccess = PermissionHelper.photoReadAccess(this)
+        handleLaunchIntent(intent)
         val app = application as PhotoSorterApp
         setContent {
             CompositionLocalProvider(LocalAppContainer provides app) {
                 PhotoSorterTheme {
                     AppNavGraph(
-                        hasPermission = hasPhotoPermission,
+                        photoReadAccess = photoReadAccess,
                         requestPermission = { onResult ->
                             onPhotoPermissionChanged = onResult
-                            readPermissionLauncher.launch(PermissionHelper.requiredReadPermission())
+                            readPermissionLauncher.launch(PermissionHelper.requiredReadPermissions())
                         },
                         openSettings = { startActivity(PermissionHelper.appSettingsIntent(this)) },
                         launchScopedStorageRequest = { pendingIntent, onResult ->
                             onScopedStorageResult = onResult
                             launchPendingIntent(pendingIntent)
-                        }
+                        },
+                        syncSettingsRequestId = syncSettingsRequestId
                     )
                 }
             }
@@ -63,7 +69,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        hasPhotoPermission = PermissionHelper.hasPhotoReadPermission(this)
+        photoReadAccess = PermissionHelper.photoReadAccess(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SYNC_SETTINGS, false) == true) {
+            syncSettingsRequestId += 1
+            intent.removeExtra(EXTRA_OPEN_SYNC_SETTINGS)
+        }
     }
 
     private fun launchPendingIntent(pendingIntent: PendingIntent) {
@@ -74,5 +93,9 @@ class MainActivity : ComponentActivity() {
         } catch (_: IntentSender.SendIntentException) {
             onScopedStorageResult?.invoke(false)
         }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_SYNC_SETTINGS = "com.local.slidebox.OPEN_SYNC_SETTINGS"
     }
 }

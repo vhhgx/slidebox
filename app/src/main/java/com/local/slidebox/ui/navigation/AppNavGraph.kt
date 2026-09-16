@@ -27,16 +27,25 @@ import com.local.slidebox.viewmodel.SortViewModel
 import com.local.slidebox.viewmodel.SortViewModelFactory
 import com.local.slidebox.viewmodel.SyncSettingsViewModel
 import com.local.slidebox.viewmodel.SyncSettingsViewModelFactory
+import com.local.slidebox.util.PhotoReadAccess
 
 @Composable
 fun AppNavGraph(
-    hasPermission: Boolean,
+    photoReadAccess: PhotoReadAccess,
     requestPermission: ((Boolean) -> Unit) -> Unit,
     openSettings: () -> Unit,
-    launchScopedStorageRequest: (PendingIntent, (Boolean) -> Unit) -> Unit
+    launchScopedStorageRequest: (PendingIntent, (Boolean) -> Unit) -> Unit,
+    syncSettingsRequestId: Long = 0L
 ) {
     val navController = rememberNavController()
     val app = LocalAppContainer.current
+    val hasPermission = photoReadAccess == PhotoReadAccess.FULL
+
+    LaunchedEffect(syncSettingsRequestId) {
+        if (syncSettingsRequestId > 0L) {
+            navController.navigate(Routes.SYNC_SETTINGS) { launchSingleTop = true }
+        }
+    }
 
     NavHost(navController = navController, startDestination = Routes.HOME) {
         composable(Routes.HOME) {
@@ -47,6 +56,7 @@ fun AppNavGraph(
             LaunchedEffect(hasPermission) { vm.refresh(hasPermission) }
             HomeScreen(
                 state = state,
+                hasPartialPhotoAccess = photoReadAccess == PhotoReadAccess.PARTIAL,
                 onRefresh = { vm.refresh(state.hasPermission) },
                 onRequestPermission = { requestPermission { granted -> vm.refresh(granted) } },
                 onOpenSettings = openSettings,
@@ -75,6 +85,9 @@ fun AppNavGraph(
                 onDismissSyncChooser = vm::dismissSyncChooser,
                 onPreviewSyncAlbum = vm::previewSelectedAlbumSync,
                 onConfirmSyncAlbum = vm::syncSelectedAlbum,
+                onSetConflictPolicy = vm::setConflictPolicy,
+                onCancelSync = vm::cancelSync,
+                onPrepareRetryPlan = vm::prepareRetryPlan,
                 onClearSyncPreview = vm::clearSyncPreview,
                 onClearSyncResult = vm::clearSyncResult,
                 onClearError = vm::clearError
@@ -118,7 +131,7 @@ fun AppNavGraph(
 
         composable(Routes.SETTINGS) {
             SettingsScreen(
-                hasPermission = hasPermission,
+                photoReadAccess = photoReadAccess,
                 onBack = { navController.popBackStack() },
                 onRequestPermission = { requestPermission { } },
                 onOpenSettings = openSettings,
@@ -135,6 +148,10 @@ fun AppNavGraph(
                 val pending = state.lastSyncResult?.pendingTrashIntent ?: return@LaunchedEffect
                 launchScopedStorageRequest(pending) { granted -> vm.onTrashRequestResult(granted) }
             }
+            LaunchedEffect(state.pendingTrashRestoreIntent) {
+                val pending = state.pendingTrashRestoreIntent ?: return@LaunchedEffect
+                launchScopedStorageRequest(pending) { granted -> vm.onTrashRestoreRequestResult(granted) }
+            }
             SyncSettingsScreen(
                 state = state,
                 onBack = { navController.popBackStack() },
@@ -143,13 +160,30 @@ fun AppNavGraph(
                 onSaveAccount = vm::saveAccount,
                 onDeleteAccount = vm::deleteAccount,
                 onSaveRule = vm::saveRule,
+                onSetRulesEnabled = vm::setRulesEnabled,
+                onDeleteRule = vm::deleteRule,
                 onAddDirectory = vm::addDirectoryTarget,
+                onDirectoryPermissionFailure = vm::reportDirectoryPermissionFailure,
                 onOpenSyncChooser = vm::openSyncChooser,
                 onDismissSyncChooser = vm::dismissSyncChooser,
                 onPreviewSyncTarget = vm::previewSelectedTargetSync,
                 onConfirmSyncTarget = vm::syncSelectedTarget,
+                onSetConflictPolicy = vm::setConflictPolicy,
+                onCancelSync = vm::cancelSync,
+                onPrepareRetryPlan = vm::prepareRetryPlan,
+                onPrepareRetryPlanFromLog = vm::prepareRetryPlanFromLog,
+                onOpenSyncLogDetails = vm::openSyncLogDetails,
+                onResumePendingAuthorization = vm::resumePendingAuthorization,
+                onClearSyncLogDetails = vm::clearSyncLogDetails,
                 onClearSyncPreview = vm::clearSyncPreview,
                 onClearSyncResult = vm::clearSyncResult,
+                onSetBackgroundTwoWaySyncEnabled = vm::setBackgroundTwoWaySyncEnabled,
+                onSetSyncScheduleSettings = vm::setSyncScheduleSettings,
+                onSetSyncSafetySettings = vm::setSyncSafetySettings,
+                onReviewAllTwoWayRules = vm::previewAllTwoWayRules,
+                onRestoreTrashRecord = vm::restoreTrashRecord,
+                onPurgeTrashRecord = vm::purgeTrashRecord,
+                onCleanupExpiredTrash = vm::cleanupExpiredTrash,
                 onClearMessages = vm::clearMessages
             )
         }
