@@ -12,9 +12,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncTargetEntity::class,
         SyncRuleEntity::class,
         SyncFileStateEntity::class,
-        SyncLogEntity::class
+        SyncLogEntity::class,
+        SyncLogDetailEntity::class,
+        SyncTrashRecordEntity::class
     ],
-    version = 2,
+    version = 8,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -24,6 +26,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncRuleDao(): SyncRuleDao
     abstract fun syncFileStateDao(): SyncFileStateDao
     abstract fun syncLogDao(): SyncLogDao
+    abstract fun syncTrashDao(): SyncTrashDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -121,6 +124,134 @@ abstract class AppDatabase : RoomDatabase() {
                         PRIMARY KEY(`id`)
                     )
                     """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `sync_logs` ADD COLUMN `pendingAuthorization` INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_log_details` (
+                        `id` TEXT NOT NULL,
+                        `logId` TEXT NOT NULL,
+                        `sortOrder` INTEGER NOT NULL,
+                        `operationId` TEXT NOT NULL,
+                        `ruleId` TEXT NOT NULL,
+                        `accountId` TEXT NOT NULL,
+                        `accountName` TEXT,
+                        `targetId` TEXT NOT NULL,
+                        `targetName` TEXT NOT NULL,
+                        `operationType` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `sourcePath` TEXT,
+                        `destinationPath` TEXT,
+                        `size` INTEGER NOT NULL,
+                        `message` TEXT,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_log_details_logId` ON `sync_log_details` (`logId`)"
+                )
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `sync_log_details` ADD COLUMN `riskType` TEXT NOT NULL DEFAULT 'COPY'"
+                )
+                db.execSQL(
+                    "ALTER TABLE `sync_log_details` ADD COLUMN `prerequisiteOperationIds` TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    "UPDATE `sync_log_details` SET `riskType` = 'SOURCE_TRASH' WHERE `operationType` IN ('TRASH_LOCAL', 'TRASH_REMOTE')"
+                )
+                db.execSQL(
+                    "UPDATE `sync_log_details` SET `riskType` = 'SNAPSHOT' WHERE `operationType` = 'WRITE_SNAPSHOT'"
+                )
+                db.execSQL(
+                    "UPDATE `sync_log_details` SET `riskType` = 'CONFLICT' WHERE `operationType` = 'CONFLICT_COPY'"
+                )
+            }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `sync_rules` ADD COLUMN `conflictPolicy` TEXT NOT NULL DEFAULT 'KEEP_BOTH'"
+                )
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `sync_logs` ADD COLUMN `pendingAuthorizationResolved` INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_trash_records` (
+                        `id` TEXT NOT NULL,
+                        `operationId` TEXT NOT NULL,
+                        `authorizationBatchId` TEXT,
+                        `logId` TEXT,
+                        `side` TEXT NOT NULL,
+                        `accountId` TEXT NOT NULL,
+                        `accountName` TEXT,
+                        `ruleId` TEXT NOT NULL,
+                        `ruleName` TEXT,
+                        `targetId` TEXT NOT NULL,
+                        `targetName` TEXT NOT NULL,
+                        `treeUri` TEXT,
+                        `originalPath` TEXT NOT NULL,
+                        `trashPath` TEXT,
+                        `restoredPath` TEXT,
+                        `displayName` TEXT NOT NULL,
+                        `size` INTEGER NOT NULL,
+                        `contentHash` TEXT,
+                        `status` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `trashedAt` INTEGER,
+                        `expiresAt` INTEGER,
+                        `restoredAt` INTEGER,
+                        `purgedAt` INTEGER,
+                        `updatedAt` INTEGER NOT NULL,
+                        `lastError` TEXT,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_sync_trash_records_operationId` ON `sync_trash_records` (`operationId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_trash_records_logId` ON `sync_trash_records` (`logId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_trash_records_status_expiresAt` ON `sync_trash_records` (`status`, `expiresAt`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_trash_records_accountId` ON `sync_trash_records` (`accountId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_trash_records_authorizationBatchId` ON `sync_trash_records` (`authorizationBatchId`)"
                 )
             }
         }

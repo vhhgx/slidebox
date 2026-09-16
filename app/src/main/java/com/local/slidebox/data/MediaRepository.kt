@@ -12,8 +12,11 @@ import android.webkit.MimeTypeMap
 import com.local.slidebox.data.model.AlbumItem
 import com.local.slidebox.data.model.MediaOperationResult
 import com.local.slidebox.data.model.PhotoItem
+import com.local.slidebox.data.sync.SyncScanSafety
 import com.local.slidebox.util.FileMoveHelper
 import com.local.slidebox.util.MediaStoreHelper
+import com.local.slidebox.util.PermissionHelper
+import com.local.slidebox.util.PhotoReadAccess
 import java.io.InputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -99,6 +102,28 @@ class MediaRepository(
         return loadPhotosBySelection(selection, arrayOf(albumId, albumId), limit, offset)
     }
 
+    suspend fun scanAlbumForSync(albumId: String): Result<List<PhotoItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(PermissionHelper.photoReadAccess(context) == PhotoReadAccess.FULL) {
+                "同步完整相册需要允许访问所有照片"
+            }
+            val photos = queryPhotos(
+                selection = "${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.BUCKET_ID} = ?",
+                selectionArgs = arrayOf(albumId, albumId),
+                limit = Int.MAX_VALUE
+            )
+            check(PermissionHelper.photoReadAccess(context) == PhotoReadAccess.FULL) {
+                "照片权限在扫描过程中发生变化，请重新授权后再同步"
+            }
+            SyncScanSafety.uniqueIndex(
+                items = photos,
+                keyOf = { it.displayName },
+                sourceLabel = "相册"
+            ).getOrThrow()
+            photos
+        }
+    }
+
     suspend fun refresh(): Result<List<AlbumItem>> = loadAlbums()
 
     private suspend fun loadPhotosBySelection(
@@ -118,27 +143,76 @@ class MediaRepository(
                 put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
                 put(MediaStore.Images.Media.MIME_TYPE, mimeTypeFor(displayName))
                 put(MediaStore.Images.Media.RELATIVE_PATH, targetPath)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) put(MediaStore.Images.Media.IS_PENDING, 1)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStoreHelper.imageCollection, values) ?: error("无法创建本地图片")
             resolver.openOutputStream(uri)?.use { output -> input.copyTo(output) } ?: error("无法写入本地图片")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
-            }
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
             queryPhotos("${MediaStore.Images.Media._ID} = ?", arrayOf(ContentUris.parseId(uri).toString()), limit = 1).firstOrNull()
         }
     }
 
     suspend fun createBatchTrashRequest(photos: List<PhotoItem>): MediaOperationResult = withContext(Dispatchers.IO) {
         if (photos.isEmpty()) return@withContext MediaOperationResult.Success
+        createTrashRequestForUris(photos.map { it.uri })
+    }
+
+    suspend fun createTrashRequestForUris(uris: List<android.net.Uri>): MediaOperationResult = withContext(Dispatchers.IO) {
+        if (uris.isEmpty()) return@withContext MediaOperationResult.Success
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            MediaOperationResult.PermissionRequired(
-                MediaStore.createTrashRequest(resolver, photos.map { it.uri }, true)
-            )
+            runCatching {
+                MediaOperationResult.PermissionRequired(
+                    MediaStore.createTrashRequest(resolver, uris, true)
+                )
+            }.getOrElse { error ->
+                MediaOperationResult.Failed(error.message ?: "无法创建系统回收站请求")
+            }
         } else {
-            deletePhotosSequentially(photos)
+            MediaOperationResult.Failed("Android 10 不支持可恢复的同步回收，已保留手机原文件")
         }
     }
+
+    suspend fun queryTrashState(uri: android.net.Uri): Result<MediaTrashState> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                "当前 Android 版本不支持系统回收站状态查询"
+            }
+            val queryArgs = Bundle().apply {
+                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+            }
+            val cursor = resolver.query(
+                uri,
+                arrayOf(MediaStore.Images.Media._ID, MediaStore.MediaColumns.IS_TRASHED),
+                queryArgs,
+                null
+            ) ?: error("系统回收站状态查询失败，未返回游标")
+            cursor.use {
+                if (!cursor.moveToFirst()) {
+                    MediaTrashState.MISSING
+                } else {
+                    val trashed = cursor.getInt(
+                        cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_TRASHED)
+                    ) != 0
+                    if (trashed) MediaTrashState.TRASHED else MediaTrashState.VISIBLE
+                }
+            }
+        }
+    }
+
+    suspend fun createBatchRestoreRequest(uris: List<android.net.Uri>): MediaOperationResult =
+        withContext(Dispatchers.IO) {
+            if (uris.isEmpty()) return@withContext MediaOperationResult.Success
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                return@withContext MediaOperationResult.Failed("Android 11 以下不支持从系统回收站恢复")
+            }
+            runCatching {
+                MediaOperationResult.PermissionRequired(
+                    MediaStore.createTrashRequest(resolver, uris, false)
+                )
+            }.getOrElse { error ->
+                MediaOperationResult.Failed(error.message ?: "无法创建系统回收站恢复请求")
+            }
+        }
 
     suspend fun movePhotoToAlbum(photo: PhotoItem, albumName: String): MediaOperationResult =
         withContext(Dispatchers.IO) {
@@ -240,7 +314,7 @@ class MediaRepository(
             null,
             null
         )?.use { cursor -> return cursor.count }
-        return 0
+        error("媒体库查询失败，未返回照片游标")
     }
 
     private fun queryPhotos(
@@ -262,12 +336,13 @@ class MediaRepository(
         }
 
         val result = mutableListOf<PhotoItem>()
-        resolver.query(
+        val cursor = resolver.query(
             MediaStoreHelper.imageCollection,
             MediaStoreHelper.imageProjection,
             queryArgs,
             null
-        )?.use { cursor ->
+        ) ?: error("媒体库查询失败，未返回照片游标")
+        cursor.use {
             while (cursor.moveToNext()) {
                 result += MediaStoreHelper.photoFromCursor(cursor)
             }
@@ -282,4 +357,10 @@ class MediaRepository(
         const val PAGE_SIZE = 250
         const val RECENT_LIMIT = 250
     }
+}
+
+enum class MediaTrashState {
+    VISIBLE,
+    TRASHED,
+    MISSING
 }

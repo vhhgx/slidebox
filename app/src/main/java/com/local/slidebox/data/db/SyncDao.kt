@@ -5,6 +5,8 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -23,6 +25,24 @@ interface SyncAccountDao {
 
     @Delete
     suspend fun delete(account: SyncAccountEntity)
+
+    @Query(
+        "DELETE FROM sync_file_states WHERE ruleId IN (SELECT id FROM sync_rules WHERE accountId = :accountId)"
+    )
+    suspend fun deleteFileStatesForAccount(accountId: String)
+
+    @Query("DELETE FROM sync_rules WHERE accountId = :accountId")
+    suspend fun deleteRulesForAccount(accountId: String)
+
+    @Query("DELETE FROM sync_accounts WHERE id = :accountId")
+    suspend fun deleteAccountById(accountId: String)
+
+    @Transaction
+    suspend fun deleteCascade(accountId: String) {
+        deleteFileStatesForAccount(accountId)
+        deleteRulesForAccount(accountId)
+        deleteAccountById(accountId)
+    }
 }
 
 @Dao
@@ -66,11 +86,26 @@ interface SyncRuleDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(rule: SyncRuleEntity)
 
+    @Query("DELETE FROM sync_file_states WHERE ruleId = :ruleId")
+    suspend fun clearFileStates(ruleId: String)
+
+    @Transaction
+    suspend fun upsertResettingState(rule: SyncRuleEntity, resetState: Boolean) {
+        if (resetState) clearFileStates(rule.id)
+        upsert(rule)
+    }
+
     @Delete
     suspend fun delete(rule: SyncRuleEntity)
 
     @Query("DELETE FROM sync_rules WHERE accountId = :accountId")
     suspend fun deleteForAccount(accountId: String)
+
+    @Query("UPDATE sync_rules SET enabled = :enabled WHERE targetId = :targetId")
+    suspend fun setEnabledForTarget(targetId: String, enabled: Boolean): Int
+
+    @Query("DELETE FROM sync_rules WHERE accountId = :accountId AND targetId = :targetId")
+    suspend fun deleteForAccountAndTarget(accountId: String, targetId: String)
 
     @Query("UPDATE sync_rules SET lastSyncAt = :timestamp WHERE id = :ruleId")
     suspend fun markSynced(ruleId: String, timestamp: Long)
@@ -89,6 +124,12 @@ interface SyncFileStateDao {
 
     @Query("DELETE FROM sync_file_states WHERE ruleId IN (:ruleIds)")
     suspend fun clearForRules(ruleIds: List<String>)
+
+    @Transaction
+    suspend fun replaceForRule(ruleId: String, states: List<SyncFileStateEntity>) {
+        clearForRule(ruleId)
+        if (states.isNotEmpty()) upsertAll(states)
+    }
 }
 
 @Dao
@@ -96,6 +137,158 @@ interface SyncLogDao {
     @Query("SELECT * FROM sync_logs ORDER BY createdAt DESC LIMIT :limit")
     fun observeLogs(limit: Int = 50): Flow<List<SyncLogEntity>>
 
+    @Query("SELECT * FROM sync_log_details WHERE logId = :logId ORDER BY sortOrder ASC")
+    suspend fun getDetailsForLog(logId: String): List<SyncLogDetailEntity>
+
+    @Query("SELECT * FROM sync_logs WHERE pendingAuthorization > 0 AND pendingAuthorizationResolved = 0 ORDER BY createdAt DESC LIMIT 1")
+    suspend fun getLatestPendingAuthorizationLog(): SyncLogEntity?
+
+    @Query("UPDATE sync_logs SET pendingAuthorization = 0, pendingAuthorizationResolved = 1 WHERE id IN (:logIds)")
+    suspend fun resolvePendingAuthorization(logIds: List<String>)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(log: SyncLogEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertDetails(details: List<SyncLogDetailEntity>)
+}
+
+@Dao
+interface SyncTrashDao {
+    @Query("SELECT * FROM sync_trash_records ORDER BY COALESCE(trashedAt, createdAt) DESC, createdAt DESC")
+    fun observeAll(): Flow<List<SyncTrashRecordEntity>>
+
+    @Query(
+        """
+        SELECT * FROM sync_trash_records
+        WHERE status IN ('MOVING', 'PENDING_AUTHORIZATION', 'AVAILABLE', 'RESTORING', 'PENDING_RESTORE_AUTHORIZATION', 'PURGING')
+        ORDER BY COALESCE(trashedAt, createdAt) DESC, createdAt DESC
+        """
+    )
+    fun observeActive(): Flow<List<SyncTrashRecordEntity>>
+
+    @Query("SELECT * FROM sync_trash_records WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): SyncTrashRecordEntity?
+
+    @Query("SELECT * FROM sync_trash_records WHERE operationId = :operationId LIMIT 1")
+    suspend fun getByOperationId(operationId: String): SyncTrashRecordEntity?
+
+    @Query(
+        """
+        SELECT * FROM sync_trash_records
+        WHERE authorizationBatchId = :authorizationBatchId
+        ORDER BY createdAt ASC
+        """
+    )
+    suspend fun getByAuthorizationBatchId(authorizationBatchId: String): List<SyncTrashRecordEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM sync_trash_records
+        WHERE accountId = :accountId
+          AND side = 'REMOTE'
+          AND (
+            status IN ('MOVING', 'PENDING_AUTHORIZATION', 'AVAILABLE', 'RESTORING', 'PENDING_RESTORE_AUTHORIZATION', 'PURGING')
+            OR (status = 'FAILED' AND trashPath IS NOT NULL)
+          )
+        """
+    )
+    suspend fun countProtectedRemoteTrash(accountId: String): Int
+
+    @Query(
+        """
+        UPDATE sync_trash_records
+        SET expiresAt = trashedAt + :retentionMillis
+        WHERE side IN ('REMOTE', 'LOCAL_TREE')
+          AND trashedAt IS NOT NULL
+          AND status IN ('AVAILABLE', 'RESTORING', 'PURGING')
+          AND (expiresAt IS NULL OR expiresAt != trashedAt + :retentionMillis)
+        """
+    )
+    suspend fun updateActiveRetention(retentionMillis: Long): Int
+
+    @Upsert
+    suspend fun upsert(record: SyncTrashRecordEntity)
+
+    @Query(
+        """
+        UPDATE sync_trash_records
+        SET status = :newStatus,
+            updatedAt = :updatedAt,
+            lastError = :lastError
+        WHERE id = :id AND status = :expectedStatus
+        """
+    )
+    suspend fun compareAndSetStatus(
+        id: String,
+        expectedStatus: String,
+        newStatus: String,
+        updatedAt: Long,
+        lastError: String? = null
+    ): Int
+
+    @Query(
+        """
+        UPDATE sync_trash_records
+        SET status = :newStatus,
+            updatedAt = :updatedAt,
+            lastError = :lastError
+        WHERE authorizationBatchId = :authorizationBatchId
+          AND status = :expectedStatus
+        """
+    )
+    suspend fun compareAndSetAuthorizationBatchStatus(
+        authorizationBatchId: String,
+        expectedStatus: String,
+        newStatus: String,
+        updatedAt: Long,
+        lastError: String? = null
+    ): Int
+
+    @Query(
+        """
+        SELECT * FROM sync_trash_records
+        WHERE status = 'AVAILABLE'
+          AND expiresAt IS NOT NULL
+          AND expiresAt <= :now
+        ORDER BY expiresAt ASC, id ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun getExpiredAvailable(now: Long, limit: Int = 100): List<SyncTrashRecordEntity>
+
+    @Query(
+        """
+        SELECT * FROM sync_trash_records
+        WHERE status = 'AVAILABLE'
+          AND expiresAt IS NOT NULL
+          AND expiresAt <= :now
+          AND (
+            expiresAt > :afterExpiresAt
+            OR (expiresAt = :afterExpiresAt AND id > :afterId)
+          )
+        ORDER BY expiresAt ASC, id ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun getExpiredAvailableAfter(
+        now: Long,
+        afterExpiresAt: Long,
+        afterId: String,
+        limit: Int = 100
+    ): List<SyncTrashRecordEntity>
+
+    @Query(
+        """
+        UPDATE sync_trash_records
+        SET logId = :logId,
+            updatedAt = :updatedAt
+        WHERE operationId IN (:operationIds)
+        """
+    )
+    suspend fun attachLog(
+        logId: String,
+        operationIds: List<String>,
+        updatedAt: Long
+    ): Int
 }

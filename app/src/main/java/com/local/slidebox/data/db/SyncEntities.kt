@@ -1,12 +1,18 @@
 package com.local.slidebox.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.local.slidebox.data.sync.SyncAccount
+import com.local.slidebox.data.sync.SyncConflictPolicy
 import com.local.slidebox.data.sync.SyncFileState
 import com.local.slidebox.data.sync.SyncMode
+import com.local.slidebox.data.sync.SyncOperationResult
+import com.local.slidebox.data.sync.SyncOperationStatus
+import com.local.slidebox.data.sync.SyncOperationType
 import com.local.slidebox.data.sync.SyncProtocol
+import com.local.slidebox.data.sync.SyncRiskType
 import com.local.slidebox.data.sync.SyncRule
 import com.local.slidebox.data.sync.SyncRunStatus
 import com.local.slidebox.data.sync.SyncTarget
@@ -54,6 +60,8 @@ data class SyncRuleEntity(
     val localTreeUri: String?,
     val remotePath: String,
     val mode: String,
+    @ColumnInfo(defaultValue = "KEEP_BOTH")
+    val conflictPolicy: String = SyncConflictPolicy.KEEP_BOTH.name,
     val enabled: Boolean,
     val lastSyncAt: Long?
 )
@@ -87,9 +95,148 @@ data class SyncLogEntity(
     val deletes: Int,
     val conflicts: Int,
     val skipped: Int,
+    @ColumnInfo(defaultValue = "0")
+    val pendingAuthorization: Int = 0,
+    @ColumnInfo(defaultValue = "0")
+    val pendingAuthorizationResolved: Boolean = false,
     val message: String?,
     val createdAt: Long
 )
+
+@Entity(
+    tableName = "sync_log_details",
+    indices = [Index(value = ["logId"])]
+)
+data class SyncLogDetailEntity(
+    @PrimaryKey val id: String,
+    val logId: String,
+    val sortOrder: Int,
+    val operationId: String,
+    val ruleId: String,
+    val accountId: String,
+    val accountName: String?,
+    val targetId: String,
+    val targetName: String,
+    val operationType: String,
+    val riskType: String,
+    val status: String,
+    val displayName: String,
+    val sourcePath: String?,
+    val destinationPath: String?,
+    val size: Long,
+    val prerequisiteOperationIds: String,
+    val message: String?
+)
+
+@Entity(
+    tableName = "sync_trash_records",
+    indices = [
+        Index(value = ["operationId"], unique = true),
+        Index(value = ["logId"]),
+        Index(value = ["status", "expiresAt"]),
+        Index(value = ["accountId"]),
+        Index(value = ["authorizationBatchId"])
+    ]
+)
+data class SyncTrashRecordEntity(
+    @PrimaryKey val id: String,
+    val operationId: String,
+    val authorizationBatchId: String?,
+    val logId: String?,
+    val side: String,
+    val accountId: String,
+    val accountName: String?,
+    val ruleId: String,
+    val ruleName: String?,
+    val targetId: String,
+    val targetName: String,
+    val treeUri: String?,
+    val originalPath: String,
+    val trashPath: String?,
+    val restoredPath: String?,
+    val displayName: String,
+    val size: Long,
+    val contentHash: String?,
+    val status: String,
+    val createdAt: Long,
+    val trashedAt: Long?,
+    val expiresAt: Long?,
+    val restoredAt: Long?,
+    val purgedAt: Long?,
+    val updatedAt: Long,
+    val lastError: String?
+)
+
+fun SyncOperationResult.shouldPersistAsLogDetail(): Boolean =
+    status != SyncOperationStatus.SUCCESS || operation.type == SyncOperationType.CONFLICT_COPY
+
+fun List<SyncOperationResult>.toLogDetailEntities(logId: String): List<SyncLogDetailEntity> {
+    val uniqueResults = distinctBy { it.operation }
+    val resultsByOperationId = uniqueResults.associateBy { it.operation.id }
+    val prerequisiteIds = uniqueResults
+        .filter { it.status != SyncOperationStatus.SUCCESS && it.operation.riskType == SyncRiskType.SOURCE_TRASH }
+        .flatMap { it.operation.prerequisiteOperationIds }
+        .toSet()
+    return uniqueResults
+        .filter { result ->
+            result.shouldPersistAsLogDetail() ||
+                (result.operation.id in prerequisiteIds && resultsByOperationId[result.operation.id]?.status == SyncOperationStatus.SUCCESS)
+        }
+        .mapIndexed { index, result -> result.toLogDetailEntity(logId, index) }
+}
+
+fun SyncOperationResult.toLogDetailEntity(
+    logId: String,
+    sortOrder: Int
+): SyncLogDetailEntity = SyncLogDetailEntity(
+    id = "$logId:${operation.id}:$sortOrder",
+    logId = logId,
+    sortOrder = sortOrder,
+    operationId = operation.id,
+    ruleId = operation.ruleId,
+    accountId = operation.accountId,
+    accountName = operation.accountName,
+    targetId = operation.targetId,
+    targetName = operation.targetName,
+    operationType = operation.type.name,
+    riskType = operation.riskType.name,
+    status = status.name,
+    displayName = operation.displayName,
+    sourcePath = operation.sourcePath,
+    destinationPath = operation.destinationPath,
+    size = operation.size,
+    prerequisiteOperationIds = operation.prerequisiteOperationIds.joinToString("\n"),
+    message = message
+)
+
+fun SyncLogDetailEntity.toOperationResult(): SyncOperationResult? {
+    val type = runCatching { SyncOperationType.valueOf(operationType) }.getOrNull() ?: return null
+    val risk = runCatching { SyncRiskType.valueOf(riskType) }.getOrNull() ?: return null
+    val operationStatus = runCatching { SyncOperationStatus.valueOf(status) }.getOrNull() ?: return null
+    return SyncOperationResult(
+        operation = com.local.slidebox.data.sync.SyncOperation(
+            id = operationId,
+            type = type,
+            riskType = risk,
+            ruleId = ruleId,
+            accountId = accountId,
+            accountName = accountName,
+            targetId = targetId,
+            targetName = targetName,
+            sourcePath = sourcePath,
+            destinationPath = destinationPath,
+            displayName = displayName,
+            size = size,
+            prerequisiteOperationIds = prerequisiteOperationIds
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+        ),
+        status = operationStatus,
+        message = message
+    )
+}
 
 fun SyncAccountEntity.toModel(password: String): SyncAccount = SyncAccount(
     id = id,
@@ -127,6 +274,7 @@ fun SyncRuleEntity.toModel(): SyncRule = SyncRule(
     localTreeUri = localTreeUri,
     remotePath = remotePath,
     mode = SyncMode.valueOf(mode),
+    conflictPolicy = runCatching { SyncConflictPolicy.valueOf(conflictPolicy) }.getOrDefault(SyncConflictPolicy.KEEP_BOTH),
     enabled = enabled,
     lastSyncAt = lastSyncAt
 )
@@ -179,6 +327,7 @@ fun SyncRule.toEntity(): SyncRuleEntity = SyncRuleEntity(
     localTreeUri = localTreeUri,
     remotePath = remotePath,
     mode = mode.name,
+    conflictPolicy = conflictPolicy.name,
     enabled = enabled,
     lastSyncAt = lastSyncAt
 )

@@ -2,32 +2,49 @@ package com.local.slidebox.data.sync
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import androidx.documentfile.provider.DocumentFile
 import com.local.slidebox.data.MediaRepository
+import com.local.slidebox.data.MediaTrashState
 import com.local.slidebox.data.model.MediaOperationResult
 import com.local.slidebox.data.db.SyncAccountDao
 import com.local.slidebox.data.db.SyncFileStateDao
 import com.local.slidebox.data.db.SyncLogDao
 import com.local.slidebox.data.db.SyncFileStateEntity
+import com.local.slidebox.data.db.SyncLogDetailEntity
 import com.local.slidebox.data.db.SyncLogEntity
 import com.local.slidebox.data.db.SyncRuleDao
 import com.local.slidebox.data.db.SyncRuleEntity
 import com.local.slidebox.data.db.SyncTargetDao
+import com.local.slidebox.data.db.SyncTrashDao
+import com.local.slidebox.data.db.SyncTrashRecordEntity
 import com.local.slidebox.data.db.toEntity
+import com.local.slidebox.data.db.toLogDetailEntities
 import com.local.slidebox.data.db.toModel
+import com.local.slidebox.data.db.toOperationResult
 import com.local.slidebox.data.model.AlbumItem
 import com.local.slidebox.data.model.PhotoItem
 import com.local.slidebox.data.sync.remote.RemoteClientFactory
+import com.local.slidebox.data.sync.remote.RemoteClientProvider
 import com.local.slidebox.data.sync.remote.RemoteFileClient
 import com.local.slidebox.data.sync.remote.RemoteFileEntry
 import com.local.slidebox.data.sync.remote.childRemotePath
+import com.local.slidebox.data.sync.remote.hasUnsafeRemotePathSegments
+import com.local.slidebox.data.sync.remote.normalizeRemotePath
 import com.local.slidebox.data.sync.security.PasswordCipher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import java.time.LocalDate
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SyncRepository(
     private val context: Context,
@@ -37,9 +54,17 @@ class SyncRepository(
     private val ruleDao: SyncRuleDao,
     private val fileStateDao: SyncFileStateDao,
     private val logDao: SyncLogDao,
+    private val trashDao: SyncTrashDao,
     private val passwordCipher: PasswordCipher = PasswordCipher(),
-    private val remoteClientFactory: RemoteClientFactory = RemoteClientFactory()
+    private val remoteClientFactory: RemoteClientProvider = RemoteClientFactory()
 ) {
+    private val cancelRequested = AtomicBoolean(false)
+    private val syncInProgress = AtomicBoolean(false)
+    private val _syncProgress = MutableStateFlow<SyncProgress?>(null)
+    private val accountNamesById = mutableMapOf<String, String>()
+    private val remoteFileCache = SyncRemoteFileCache()
+    val syncProgress: StateFlow<SyncProgress?> = _syncProgress.asStateFlow()
+
     val accounts: Flow<List<SyncAccount>> = accountDao.observeAccounts().map { rows ->
         rows.map { it.toModel(passwordCipher.decrypt(it.encryptedPassword)) }
     }
@@ -48,6 +73,43 @@ class SyncRepository(
     val rules: Flow<List<SyncRule>> = ruleDao.observeRules().map { rows -> rows.map { it.toModel() } }
 
     val logs: Flow<List<SyncLogEntity>> = logDao.observeLogs()
+    val trashRecords: Flow<List<SyncTrashRecordEntity>> = trashDao.observeAll()
+    val activeTrashRecords: Flow<List<SyncTrashRecordEntity>> = trashDao.observeActive()
+    val backgroundTwoWaySyncEnabled: Flow<Boolean> = SyncScheduler.observeEnabled(context)
+    val syncScheduleSettings: Flow<SyncScheduleSettings> = SyncScheduler.observeScheduleSettings(context)
+    val syncSafetySettings: Flow<SyncSafetySettings> = SyncSafetyPreferences.observe(context)
+
+    suspend fun setBackgroundTwoWaySyncEnabled(enabled: Boolean) {
+        SyncScheduler.setEnabled(context, enabled)
+    }
+
+    suspend fun setSyncScheduleSettings(settings: SyncScheduleSettings) {
+        SyncScheduler.setScheduleSettings(context, settings)
+    }
+
+    suspend fun setSyncSafetySettings(settings: SyncSafetySettings) {
+        check(syncInProgress.compareAndSet(false, true)) {
+            "已有同步、恢复或清理任务正在运行"
+        }
+        try {
+            val normalized = settings.normalized()
+            SyncSafetyPreferences.set(context, normalized)
+            trashDao.updateActiveRetention(
+                normalized.trashRetention.days.toLong() * 24L * 60L * 60L * 1_000L
+            )
+        } finally {
+            syncInProgress.set(false)
+        }
+    }
+
+    fun cancelCurrentSync() {
+        cancelRequested.set(true)
+        _syncProgress.value = _syncProgress.value?.copy(
+            phase = SyncProgressPhase.CANCELLED,
+            currentFileName = "正在取消",
+            canCancel = false
+        )
+    }
 
     fun observeSettingsState(albums: Flow<List<AlbumItem>>): Flow<SyncSettingsSnapshot> = combine(
         accounts,
@@ -79,166 +141,1316 @@ class SyncRepository(
     suspend fun saveAccountAfterTest(draft: SyncAccountDraft): Result<SyncAccount> = withContext(Dispatchers.IO) {
         val test = testConnection(draft)
         if (!test.success) return@withContext Result.failure(IllegalStateException(test.message))
-        val now = System.currentTimeMillis()
-        val existing = draft.id?.let { accountDao.getAccount(it) }
-        val account = draft.toAccount(now, existing?.createdAt ?: now)
-        accountDao.upsert(account.toEntity(passwordCipher.encrypt(account.password)))
-        Result.success(account)
+        if (!syncInProgress.compareAndSet(false, true)) {
+            return@withContext Result.failure(IllegalStateException("已有同步、恢复或清理任务正在运行"))
+        }
+        try {
+            val now = System.currentTimeMillis()
+            val existingRow = draft.id?.let { accountDao.getAccount(it) }
+            val account = draft.toAccount(now, existingRow?.createdAt ?: now)
+            if (existingRow != null) {
+                val existing = existingRow.toModel(passwordCipher.decrypt(existingRow.encryptedPassword))
+                val accountRules = ruleDao.getRulesForAccount(existing.id).map { it.toModel() }
+                val protectedTrashCount = trashDao.countProtectedRemoteTrash(existing.id)
+                SyncAccountMutationPolicy.blockingReason(
+                    existing = existing,
+                    proposed = account,
+                    rules = accountRules,
+                    protectedRemoteTrashCount = protectedTrashCount
+                )?.let { message ->
+                    return@withContext Result.failure(IllegalStateException(message))
+                }
+            }
+            accountDao.upsert(account.toEntity(passwordCipher.encrypt(account.password)))
+            remoteFileCache.invalidateAccount(account.id)
+            Result.success(account)
+        } finally {
+            syncInProgress.set(false)
+        }
     }
 
-    suspend fun deleteAccount(accountId: String) = withContext(Dispatchers.IO) {
-        val account = accountDao.getAccount(accountId) ?: return@withContext
-        val accountRules = ruleDao.getRulesForAccount(accountId)
-        val ruleIds = accountRules.map { it.id }
-        if (ruleIds.isNotEmpty()) fileStateDao.clearForRules(ruleIds)
-        ruleDao.deleteForAccount(accountId)
-        accountDao.delete(account)
+    suspend fun deleteAccount(accountId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!syncInProgress.compareAndSet(false, true)) {
+            return@withContext Result.failure(IllegalStateException("已有同步、恢复或清理任务正在运行"))
+        }
+        try {
+            val protectedRemoteTrash = trashDao.countProtectedRemoteTrash(accountId)
+            if (protectedRemoteTrash > 0) {
+                return@withContext Result.failure(
+                    IllegalStateException("该账号还有 $protectedRemoteTrash 个 NAS 回收项目，请先恢复或永久清理")
+                )
+            }
+            accountDao.getAccount(accountId)
+                ?: return@withContext Result.failure(IllegalArgumentException("同步账号不存在"))
+            accountDao.deleteCascade(accountId)
+            remoteFileCache.invalidateAccount(accountId)
+            Result.success(Unit)
+        } finally {
+            syncInProgress.set(false)
+        }
     }
 
     suspend fun saveTarget(target: SyncTarget) = withContext(Dispatchers.IO) {
-        targetDao.upsert(target.toEntity())
+        check(syncInProgress.compareAndSet(false, true)) {
+            "已有同步、恢复或清理任务正在运行"
+        }
+        try {
+            targetDao.upsert(target.toEntity())
+        } finally {
+            syncInProgress.set(false)
+        }
     }
 
     suspend fun saveRule(draft: SyncRuleDraft): Result<SyncRule> = withContext(Dispatchers.IO) {
-        if (draft.remotePath.isBlank()) return@withContext Result.failure(IllegalArgumentException("远程目录不能为空"))
-        targetDao.upsert(draft.target.toEntity())
-        val existing = ruleDao.getRule(draft.accountId, draft.target.id)
-        val rule = SyncRule(
-            id = existing?.id ?: UUID.randomUUID().toString(),
-            accountId = draft.accountId,
-            targetId = draft.target.id,
-            targetType = draft.target.type,
-            targetName = draft.target.name,
-            albumId = draft.target.albumId,
-            localRelativePath = draft.target.relativePath,
-            localTreeUri = draft.target.treeUri,
-            remotePath = draft.remotePath.trim(),
-            mode = draft.mode,
-            enabled = draft.enabled,
-            lastSyncAt = existing?.lastSyncAt
-        )
-        ruleDao.upsert(rule.toEntity())
-        Result.success(rule)
+        SyncRuleRemotePathValidator.validate(draft.remotePath)?.let { message ->
+            return@withContext Result.failure(IllegalArgumentException(message))
+        }
+        if (!syncInProgress.compareAndSet(false, true)) {
+            return@withContext Result.failure(IllegalStateException("已有同步、恢复或清理任务正在运行"))
+        }
+        try {
+            targetDao.upsert(draft.target.toEntity())
+            val existing = ruleDao.getRule(draft.accountId, draft.target.id)
+            val rule = SyncRule(
+                id = existing?.id ?: UUID.randomUUID().toString(),
+                accountId = draft.accountId,
+                targetId = draft.target.id,
+                targetType = draft.target.type,
+                targetName = draft.target.name,
+                albumId = draft.target.albumId,
+                localRelativePath = draft.target.relativePath,
+                localTreeUri = draft.target.treeUri,
+                remotePath = draft.remotePath.trim(),
+                mode = draft.mode,
+                conflictPolicy = draft.conflictPolicy,
+                enabled = draft.enabled,
+                lastSyncAt = existing?.lastSyncAt
+            )
+            val resetState = existing != null && (
+                existing.mode != rule.mode.name ||
+                    existing.remotePath.trim() != rule.remotePath ||
+                    existing.targetType != rule.targetType.name ||
+                    existing.albumId != rule.albumId ||
+                    existing.localRelativePath != rule.localRelativePath ||
+                    existing.localTreeUri != rule.localTreeUri
+                )
+            ruleDao.upsertResettingState(rule.toEntity(), resetState)
+            remoteFileCache.invalidateAccount(rule.accountId)
+            Result.success(rule)
+        } finally {
+            syncInProgress.set(false)
+        }
+    }
+
+    suspend fun setRulesEnabled(targetId: String, enabled: Boolean): Result<Int> = withContext(Dispatchers.IO) {
+        if (targetId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("同步对象不能为空"))
+        }
+        if (!syncInProgress.compareAndSet(false, true)) {
+            return@withContext Result.failure(IllegalStateException("已有同步、恢复或清理任务正在运行"))
+        }
+        try {
+            Result.success(ruleDao.setEnabledForTarget(targetId, enabled))
+        } finally {
+            syncInProgress.set(false)
+        }
+    }
+
+    suspend fun deleteRule(accountId: String, targetId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!syncInProgress.compareAndSet(false, true)) {
+            return@withContext Result.failure(IllegalStateException("已有同步、恢复或清理任务正在运行"))
+        }
+        try {
+            val rule = ruleDao.getRule(accountId, targetId)
+                ?: return@withContext Result.failure(IllegalArgumentException("同步规则不存在"))
+            fileStateDao.clearForRules(listOf(rule.id))
+            ruleDao.deleteForAccountAndTarget(accountId, targetId)
+            remoteFileCache.invalidateAccount(accountId)
+            Result.success(Unit)
+        } finally {
+            syncInProgress.set(false)
+        }
     }
 
     suspend fun rulesForAlbum(album: AlbumItem): List<SyncRule> = withContext(Dispatchers.IO) {
         ruleDao.getEnabledRulesForTarget(album.toSyncTarget().id).map { it.toModel() }
     }
 
-    suspend fun syncAlbum(album: AlbumItem, accountId: String?): SyncRunResult = withContext(Dispatchers.IO) {
+    suspend fun syncAlbum(
+        album: AlbumItem,
+        accountId: String?,
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap(),
+        deletionApproval: SyncDeletionApproval? = null,
+        expectedPlanFingerprint: String? = null
+    ): SyncRunResult = withContext(Dispatchers.IO) {
         val target = album.toSyncTarget()
         val rules = ruleDao.getEnabledRulesForTarget(target.id).map { it.toModel() }
             .filter { accountId == null || it.accountId == accountId }
         if (rules.isEmpty()) {
-            return@withContext SyncRunResult(accountId, target.id, SyncRunStatus.FAILED, message = "该相册没有可用同步配置")
+            val message = "该相册没有可用同步配置"
+            updateNoRuleFailureProgress(target.name, message)
+            return@withContext SyncRunResult(accountId, target.id, SyncRunStatus.FAILED, message = message, errors = listOf(message))
         }
-        syncRules(rules)
+        return@withContext try {
+            syncRules(rules, conflictPolicies, deletionApproval, expectedPlanFingerprint)
+        } finally {
+            remoteFileCache.clear()
+        }
     }
 
-    suspend fun previewAlbumSync(album: AlbumItem, accountId: String?): SyncPreview = withContext(Dispatchers.IO) {
+    suspend fun previewAlbumSync(
+        album: AlbumItem,
+        accountId: String?,
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap()
+    ): SyncPreview = withContext(Dispatchers.IO) {
         val target = album.toSyncTarget()
         val rules = ruleDao.getEnabledRulesForTarget(target.id).map { it.toModel() }
             .filter { accountId == null || it.accountId == accountId }
         if (rules.isEmpty()) {
             return@withContext SyncPreview(accountId, target.id, errors = listOf("该相册没有可用同步配置"))
         }
-        previewRules(rules)
+        previewRules(rules, conflictPolicies)
     }
 
-    suspend fun syncTarget(target: SyncTarget, accountId: String?): SyncRunResult = withContext(Dispatchers.IO) {
+    suspend fun syncTarget(
+        target: SyncTarget,
+        accountId: String?,
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap(),
+        deletionApproval: SyncDeletionApproval? = null,
+        expectedPlanFingerprint: String? = null
+    ): SyncRunResult = withContext(Dispatchers.IO) {
         val rules = ruleDao.getEnabledRulesForTarget(target.id).map { it.toModel() }
             .filter { accountId == null || it.accountId == accountId }
         if (rules.isEmpty()) {
-            return@withContext SyncRunResult(accountId, target.id, SyncRunStatus.FAILED, message = "该同步对象没有可用同步配置")
+            val message = "该同步对象没有可用同步配置"
+            updateNoRuleFailureProgress(target.name, message)
+            return@withContext SyncRunResult(accountId, target.id, SyncRunStatus.FAILED, message = message, errors = listOf(message))
         }
-        syncRules(rules)
+        return@withContext try {
+            syncRules(rules, conflictPolicies, deletionApproval, expectedPlanFingerprint)
+        } finally {
+            remoteFileCache.clear()
+        }
     }
 
-    suspend fun previewTargetSync(target: SyncTarget, accountId: String?): SyncPreview = withContext(Dispatchers.IO) {
+    suspend fun previewTargetSync(
+        target: SyncTarget,
+        accountId: String?,
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap()
+    ): SyncPreview = withContext(Dispatchers.IO) {
         val rules = ruleDao.getEnabledRulesForTarget(target.id).map { it.toModel() }
             .filter { accountId == null || it.accountId == accountId }
         if (rules.isEmpty()) {
             return@withContext SyncPreview(accountId, target.id, errors = listOf("该同步对象没有可用同步配置"))
         }
-        previewRules(rules)
+        previewRules(rules, conflictPolicies)
     }
 
-    suspend fun syncRule(rule: SyncRule): SyncRunResult = syncRules(listOf(rule))
+    suspend fun syncRule(rule: SyncRule): SyncRunResult = try {
+        syncRules(listOf(rule))
+    } finally {
+        remoteFileCache.clear()
+    }
 
+    suspend fun previewEnabledTwoWayRules(
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap()
+    ): SyncPreview = withContext(Dispatchers.IO) {
+        val enabledRules = rules.first().filter { it.enabled && it.mode.runsInBackground() }
+        if (enabledRules.isEmpty()) {
+            return@withContext SyncPreview(
+                accountId = null,
+                targetId = null,
+                errors = listOf("没有启用的后台同步或备份规则")
+            )
+        }
+        previewRules(enabledRules, conflictPolicies)
+    }
 
-    private suspend fun previewRules(rules: List<SyncRule>): SyncPreview {
-        var uploads = 0
-        var downloads = 0
-        var localTrash = 0
-        var remoteTrash = 0
-        var conflicts = 0
-        val warnings = mutableListOf<String>()
+    suspend fun syncEnabledTwoWayRules(
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap(),
+        deletionApproval: SyncDeletionApproval? = null,
+        expectedPlanFingerprint: String? = null
+    ): SyncRunResult = withContext(Dispatchers.IO) {
+        val enabledRules = rules.first().filter { it.enabled && it.mode.runsInBackground() }
+        if (enabledRules.isEmpty()) {
+            return@withContext SyncRunResult(
+                accountId = null,
+                targetId = null,
+                status = SyncRunStatus.COMPLETED,
+                message = "没有启用的后台同步或备份规则"
+            )
+        }
+        try {
+            syncRules(
+                inputRules = enabledRules,
+                conflictPolicies = conflictPolicies,
+                deletionApproval = deletionApproval,
+                expectedPlanFingerprint = expectedPlanFingerprint
+            )
+        } finally {
+            remoteFileCache.clear()
+        }
+    }
+
+    suspend fun logDetailsFor(logId: String): List<SyncLogDetailEntity> = withContext(Dispatchers.IO) {
+        logDao.getDetailsForLog(logId)
+    }
+
+    suspend fun latestPendingAuthorizationLog(): SyncLogEntity? = withContext(Dispatchers.IO) {
+        logDao.getLatestPendingAuthorizationLog()
+    }
+
+    suspend fun resolvePendingAuthorizationLogs(logIds: Set<String>) = withContext(Dispatchers.IO) {
+        if (logIds.isEmpty()) return@withContext
+        logDao.resolvePendingAuthorization(logIds.toList())
+        val now = System.currentTimeMillis()
+        trashRecords.first()
+            .filter {
+                it.logId in logIds &&
+                    it.statusValue() == SyncTrashStatus.PENDING_AUTHORIZATION
+            }
+            .forEach { record ->
+                trashDao.upsert(
+                    record.copy(
+                        status = SyncTrashStatus.CANCELLED.name,
+                        updatedAt = now,
+                        lastError = "该授权批次已被后续检查取代"
+                    )
+                )
+            }
+    }
+
+    suspend fun resumePendingMediaTrashAuthorization(logId: String): SyncRunResult = withContext(Dispatchers.IO) {
+        if (!syncInProgress.compareAndSet(false, true)) {
+            val message = "已有同步、恢复或清理任务正在运行"
+            return@withContext SyncRunResult(null, null, SyncRunStatus.FAILED, message = message, errors = listOf(message))
+        }
+        try {
+            val records = trashRecords.first().filter { record ->
+                record.logId == logId && record.statusValue() == SyncTrashStatus.PENDING_AUTHORIZATION
+            }
+            if (records.isEmpty()) {
+                return@withContext SyncRunResult(
+                    accountId = null,
+                    targetId = null,
+                    status = SyncRunStatus.COMPLETED,
+                    message = "该批系统回收操作已经处理完成"
+                )
+            }
+            val detailsByOperationId = logDao.getDetailsForLog(logId)
+                .mapNotNull { it.toOperationResult() }
+                .associateBy { it.operation.id }
+            val now = System.currentTimeMillis()
+            val visibleRecords = mutableListOf<SyncTrashRecordEntity>()
+            val unresolvedRecords = mutableListOf<SyncTrashRecordEntity>()
+            val errors = mutableListOf<String>()
+            val confirmedOperationIds = mutableSetOf<String>()
+            val failedOperationMessages = mutableMapOf<String, String>()
+            var confirmedCount = 0
+            records.forEach { record ->
+                val uri = record.trashPath
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(Uri::parse)
+                if (uri == null) {
+                    val message = "系统回收 URI 不存在：${record.displayName}"
+                    errors += message
+                    failedOperationMessages[record.operationId] = message
+                    trashDao.upsert(
+                        record.copy(
+                            status = SyncTrashStatus.FAILED.name,
+                            updatedAt = now,
+                            lastError = message
+                        )
+                    )
+                    return@forEach
+                }
+                mediaRepository.queryTrashState(uri).fold(
+                    onSuccess = { state ->
+                        when (state) {
+                            MediaTrashState.TRASHED -> {
+                                confirmedCount++
+                                confirmedOperationIds += record.operationId
+                                trashDao.upsert(
+                                    record.copy(
+                                        status = SyncTrashStatus.AVAILABLE.name,
+                                        trashedAt = record.trashedAt ?: now,
+                                        updatedAt = now,
+                                        lastError = null
+                                    )
+                                )
+                            }
+                            MediaTrashState.VISIBLE -> visibleRecords += record
+                            MediaTrashState.MISSING -> {
+                                val message = "照片已不存在，无法继续系统回收：${record.displayName}"
+                                errors += message
+                                failedOperationMessages[record.operationId] = message
+                                trashDao.upsert(
+                                    record.copy(
+                                        status = SyncTrashStatus.MISSING.name,
+                                        updatedAt = now,
+                                        lastError = message
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    onFailure = { error ->
+                        val message = "无法核验系统回收状态：${error.message ?: record.displayName}"
+                        errors += message
+                        unresolvedRecords += record
+                        trashDao.upsert(record.copy(updatedAt = now, lastError = message))
+                    }
+                )
+            }
+
+            val pendingRequests = mutableListOf<SyncPendingTrashRequest>()
+            visibleRecords
+                .groupBy { it.authorizationBatchId ?: it.id }
+                .forEach { (batchId, batchRecords) ->
+                    val uris = batchRecords.mapNotNull { record ->
+                        record.trashPath?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+                    }
+                    when (val request = mediaRepository.createTrashRequestForUris(uris)) {
+                        is MediaOperationResult.PermissionRequired -> pendingRequests += SyncPendingTrashRequest(
+                            batchId = batchId,
+                            pendingIntent = request.pendingIntent,
+                            operationIds = batchRecords.map { it.operationId }.toSet()
+                        )
+                        is MediaOperationResult.Failed -> errors += request.message
+                        MediaOperationResult.Success -> errors += "系统未返回回收授权请求"
+                    }
+                }
+
+            val pendingRecords = visibleRecords + unresolvedRecords
+            val operationResults = records.mapNotNull { record ->
+                val historical = detailsByOperationId[record.operationId] ?: return@mapNotNull null
+                when {
+                    record in visibleRecords || record in unresolvedRecords -> historical.copy(
+                        status = SyncOperationStatus.PENDING_AUTHORIZATION,
+                        message = record.lastError ?: "等待系统回收站确认"
+                    )
+                    record.operationId in confirmedOperationIds -> historical.copy(
+                        status = SyncOperationStatus.SUCCESS,
+                        message = "已核验照片位于系统回收站"
+                    )
+                    else -> historical.copy(
+                        status = SyncOperationStatus.FAILED,
+                        message = failedOperationMessages[record.operationId] ?: record.lastError
+                    )
+                }
+            }
+            val pendingCount = pendingRecords.size
+            val message = when {
+                pendingRequests.isNotEmpty() -> "还有 $pendingCount 个文件等待系统回收站确认"
+                pendingCount > 0 -> "仍有 $pendingCount 个文件无法重建系统回收请求"
+                errors.isNotEmpty() -> errors.first()
+                else -> "系统回收状态核验完成"
+            }
+            SyncRunResult(
+                accountId = records.map { it.accountId }.distinct().singleOrNull(),
+                targetId = records.map { it.targetId }.distinct().singleOrNull(),
+                status = if (pendingCount == 0 && errors.isEmpty()) SyncRunStatus.COMPLETED else SyncRunStatus.FAILED,
+                summary = SyncPlanSummary(
+                    localTrash = confirmedCount,
+                    pendingAuthorization = pendingCount
+                ),
+                message = message,
+                errors = errors.distinct(),
+                pendingTrashIntent = pendingRequests.firstOrNull()?.pendingIntent,
+                pendingTrashCount = pendingCount,
+                pendingTrashRequests = pendingRequests,
+                operationResults = operationResults
+            )
+        } finally {
+            syncInProgress.set(false)
+        }
+    }
+
+    suspend fun retryPlanForLog(logId: String): SyncRetryPlan = withContext(Dispatchers.IO) {
+        val operationResults = logDao.getDetailsForLog(logId)
+            .mapNotNull { it.toOperationResult() }
+        val operations = operationResults
+            .map { it.operation }
+            .distinct()
+        val ruleModesById = operations
+            .map { it.ruleId }
+            .distinct()
+            .mapNotNull { ruleId -> ruleDao.getRuleById(ruleId)?.toModel()?.let { it.id to it.mode } }
+            .toMap()
+        SyncRetryPlanner.fromPreviousRun(
+            plan = SyncExecutionPlan(
+                operations = operations,
+                ruleModesById = ruleModesById
+            ),
+            operationResults = operationResults
+        )
+    }
+
+    suspend fun verifyRetryPlan(retryPlan: SyncRetryPlan): SyncRetryPreflightResult = withContext(Dispatchers.IO) {
+        val retryOperationsById = retryPlan.operations.associateBy { it.id }
+        SyncRetryPreflight.verify(
+            retryPlan = retryPlan,
+            remoteClientForAccount = { accountId ->
+                val accountRow = accountDao.getAccount(accountId)
+                if (accountRow == null) {
+                    null
+                } else {
+                    val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
+                    rememberAccountName(account)
+                    remoteClientFactory.create(account)
+                }
+            },
+            localTargetMatches = { requirement ->
+                val retryOperation = retryOperationsById[requirement.retryOperationId]
+                val rule = retryOperation?.let { ruleDao.getRuleById(it.ruleId)?.toModel() }
+                if (rule == null) false else verifyRetryLocalTarget(rule, requirement)
+            }
+        )
+    }
+
+    suspend fun prepareRetryPlan(retryPlan: SyncRetryPlan): SyncRetryPlan = withContext(Dispatchers.IO) {
+        SyncRetryPlanner.applyPreflight(retryPlan, verifyRetryPlan(retryPlan))
+    }
+
+    suspend fun executeRetryPlan(
+        retryPlan: SyncRetryPlan,
+        deletionApproval: SyncDeletionApproval? = null
+    ): SyncRunResult {
+        if (!syncInProgress.compareAndSet(false, true)) {
+            val message = "已有同步、恢复或清理任务正在运行"
+            return SyncRunResult(
+                accountId = retryPlan.operations.map { it.accountId }.distinct().singleOrNull(),
+                targetId = retryPlan.operations.map { it.targetId }.distinct().singleOrNull(),
+                status = SyncRunStatus.FAILED,
+                message = message,
+                errors = listOf(message)
+            )
+        }
+        return try {
+            executeRetryPlanLocked(retryPlan, deletionApproval)
+        } finally {
+            syncInProgress.set(false)
+            remoteFileCache.clear()
+        }
+    }
+
+    private suspend fun executeRetryPlanLocked(
+        retryPlan: SyncRetryPlan,
+        deletionApproval: SyncDeletionApproval?
+    ): SyncRunResult = withContext(Dispatchers.IO) {
+        cancelRequested.set(false)
+        recoverInterruptedTrashOperationsLocked()
+        pendingInProgressTrashRecord()?.let { record ->
+            val message = "${record.displayName} 的回收站操作尚未完成，暂不能重试同步"
+            return@withContext SyncRunResult(
+                accountId = retryPlan.operations.map { it.accountId }.distinct().singleOrNull(),
+                targetId = retryPlan.operations.map { it.targetId }.distinct().singleOrNull(),
+                status = SyncRunStatus.FAILED,
+                message = message,
+                errors = listOf(message)
+            )
+        }
+        val preparedPlan = prepareRetryPlan(retryPlan)
+        val retryRules = retryRulesFor(preparedPlan)
+        val retryRuleById = retryRules.associateBy { it.id }
+        val compatibilityErrors = SyncPlanSafety.unsupportedLocalMediaTrashErrors(
+            operations = preparedPlan.operations,
+            ruleById = retryRuleById,
+            supportsRecoverableLocalMediaTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        )
+        if (compatibilityErrors.isNotEmpty()) {
+            val formattedErrors = compatibilityErrors.map { it.format() }
+            return@withContext SyncRunResult(
+                accountId = retryRules.map { it.accountId }.distinct().singleOrNull(),
+                targetId = retryRules.map { it.targetId }.distinct().singleOrNull(),
+                status = SyncRunStatus.FAILED,
+                message = formattedErrors.first(),
+                errors = formattedErrors,
+                retryPlan = preparedPlan
+            )
+        }
+        val protectedCounts = mutableMapOf<String, Int>()
+        retryRules.forEach { rule ->
+            val localCount = localPreviewMap(rule).fold(
+                onSuccess = { it.size },
+                onFailure = { error ->
+                    val message = formatRuleError(
+                        rule,
+                        error.message ?: "重试前无法完整扫描本地照片或目录"
+                    )
+                    return@withContext SyncRunResult(
+                        accountId = retryRules.map { it.accountId }.distinct().singleOrNull(),
+                        targetId = retryRules.map { it.targetId }.distinct().singleOrNull(),
+                        status = SyncRunStatus.FAILED,
+                        message = message,
+                        errors = listOf(message),
+                        retryPlan = preparedPlan
+                    )
+                }
+            )
+            protectedCounts[rule.id] = maxOf(
+                fileStateDao.getStatesForRule(rule.id).size,
+                localCount
+            )
+        }
+        val executionPlan = SyncExecutionPlan(
+            operations = preparedPlan.operations,
+            warnings = preparedPlan.warnings,
+            ruleModesById = retryRuleById.mapValues { it.value.mode },
+            protectedItemCount = protectedCounts.values.sum(),
+            protectedItemCountsByRule = protectedCounts
+        )
+        val operationResults = mutableListOf<SyncOperationResult>()
         val errors = mutableListOf<String>()
-        val previewPhoneMoveTrashTargets = mutableSetOf<String>()
-        rules.forEach { rule ->
+        updateProgress(
+            phase = SyncProgressPhase.PLANNING,
+            rules = retryRules,
+            completedOps = 0,
+            totalOps = preparedPlan.operations.size,
+            completedBytes = 0L,
+            totalBytes = preparedPlan.operations.sumOf { it.size },
+            currentFileName = "准备重试"
+        )
+
+        if (retryRules.isEmpty() && preparedPlan.operations.isNotEmpty()) {
+            errors += "重试规则不存在，无法执行"
+        }
+        errors += SyncRetryRuleHealthGate.blockingErrors(
+            retryPlan = preparedPlan,
+            rules = retryRules,
+            accountName = { accountId -> accountDisplayName(accountId) },
+            hasPersistedLocalTreePermission = { treeUri -> hasPersistedLocalTreePermission(treeUri) }
+        )
+        errors += SyncBackupPolicy.destructiveOperationErrors(executionPlan).map { it.format() }
+
+        val deletionGuard = SyncDeletionGuard.evaluate(
+            executionPlan,
+            SyncSafetyPreferences.get(context)
+        )
+        if (!deletionGuard.isApprovedBy(deletionApproval)) {
+            val message = deletionGuard.warningText()
+                ?: "高风险删除重试已暂停，请重新执行完整同步预览"
+            val blockedResults = SyncDeletionGuard.blockedOperationResults(executionPlan, message)
+            val logError = tryLogSyncResult(
+                rules = retryRules,
+                status = SyncRunStatus.AWAITING_DELETION_APPROVAL,
+                summary = executionPlan.summary,
+                message = message,
+                errors = listOf(message),
+                operationResults = blockedResults
+            )
+            val resultErrors = if (logError == null) listOf(message) else listOf(message, logError)
+            updateProgress(
+                phase = SyncProgressPhase.FAILED,
+                rules = retryRules,
+                completedOps = 0,
+                totalOps = preparedPlan.operations.size,
+                completedBytes = 0L,
+                totalBytes = preparedPlan.operations.sumOf { it.size },
+                currentFileName = message,
+                canCancel = false
+            )
+            return@withContext SyncRunResult(
+                accountId = preparedPlan.operations.map { it.accountId }.distinct().singleOrNull(),
+                targetId = preparedPlan.operations.map { it.targetId }.distinct().singleOrNull(),
+                status = SyncRunStatus.AWAITING_DELETION_APPROVAL,
+                summary = executionPlan.summary,
+                message = message,
+                errors = resultErrors,
+                operationResults = blockedResults,
+                deletionGuard = deletionGuard
+            )
+        }
+
+        if (errors.isEmpty() && preparedPlan.isReadyToExecute()) {
+            val rulesById = retryRules.associateBy { it.id }
+            while (!cancelRequested.get()) {
+                SyncRetryExecutionPlanner.skippedByFailedPrerequisites(preparedPlan, operationResults)
+                    .forEach { appendOperationResult(executionPlan, operationResults, it) }
+                val nextOperations = SyncRetryExecutionPlanner.nextRunnableOperations(preparedPlan, operationResults)
+                if (nextOperations.isEmpty()) break
+                val completedBefore = operationResults.map { it.operation }.toSet()
+                nextOperations.forEach { operation ->
+                    if (isCancellationRequested(errors)) return@forEach
+                    executeRetryOperation(
+                        operation = operation,
+                        rulesById = rulesById,
+                        plan = executionPlan,
+                        operationResults = operationResults,
+                        errors = errors
+                    )
+                }
+                nextOperations
+                    .filter { operation ->
+                        operation !in operationResults.map { it.operation }.toSet() &&
+                            operation !in completedBefore
+                    }
+                    .forEach { operation ->
+                        recordRetryOperationResult(
+                            executionPlan,
+                            operationResults,
+                            operation,
+                            SyncOperationStatus.FAILED,
+                            "重试操作没有返回结果"
+                        )
+                    }
+            }
+        }
+
+        val directErrors = (preparedPlan.warnings + errors).distinct()
+        val finalizationBeforeLog = SyncRetryRunFinalizer.finalize(
+            retryPlan = preparedPlan,
+            operationResults = operationResults,
+            directErrors = directErrors,
+            cancelled = cancelRequested.get()
+        )
+        val logError = tryLogSyncResult(
+            rules = retryRules,
+            status = finalizationBeforeLog.audit.status,
+            summary = finalizationBeforeLog.audit.summary,
+            message = finalizationBeforeLog.audit.message,
+            errors = finalizationBeforeLog.audit.errors,
+            operationResults = finalizationBeforeLog.operationResults
+        )
+        val finalization = SyncRetryRunFinalizer.finalize(
+            retryPlan = preparedPlan,
+            operationResults = operationResults,
+            directErrors = directErrors,
+            cancelled = cancelRequested.get(),
+            logError = logError
+        )
+        updateProgress(
+            phase = if (finalization.audit.status == SyncRunStatus.COMPLETED) SyncProgressPhase.COMPLETED else if (cancelRequested.get()) SyncProgressPhase.CANCELLED else SyncProgressPhase.FAILED,
+            rules = retryRules,
+            completedOps = SyncProgressCalculator.completedOps(finalization.operationResults),
+            totalOps = preparedPlan.operations.size,
+            completedBytes = SyncProgressCalculator.completedBytes(finalization.operationResults),
+            totalBytes = preparedPlan.operations.sumOf { it.size },
+            currentFileName = finalization.audit.message,
+            canCancel = false
+        )
+        val nextRetryPlan = if (finalization.audit.status == SyncRunStatus.FAILED) {
+            SyncRetryPlanner.fromPreviousRun(executionPlan, finalization.operationResults)
+                .takeIf { it.hasFeedback() }
+        } else {
+            null
+        }
+        SyncRunResult(
+            accountId = if (preparedPlan.operations.map { it.accountId }.distinct().size == 1) preparedPlan.operations.firstOrNull()?.accountId else null,
+            targetId = if (preparedPlan.operations.map { it.targetId }.distinct().size == 1) preparedPlan.operations.firstOrNull()?.targetId else null,
+            status = finalization.audit.status,
+            summary = finalization.audit.summary,
+            message = finalization.audit.message,
+            errors = finalization.audit.errors,
+            operationResults = finalization.operationResults,
+            retryPlan = nextRetryPlan
+        )
+    }
+
+    private suspend fun retryRulesFor(retryPlan: SyncRetryPlan): List<SyncRule> {
+        val rules = retryPlan.operations
+            .map { it.ruleId }
+            .distinct()
+            .mapNotNull { ruleId -> ruleDao.getRuleById(ruleId)?.toModel() }
+        return rules.map { rule ->
             val accountRow = accountDao.getAccount(rule.accountId)
             if (accountRow == null) {
-                errors += "账号不存在：${rule.accountId}"
+                rule
+            } else {
+                val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
+                rememberAccountName(account)
+                val historicalRemotePath = retryPlan.operations
+                    .asSequence()
+                    .filter { it.ruleId == rule.id }
+                    .mapNotNull { operation -> operation.destinationPath ?: operation.sourcePath }
+                    .firstOrNull()
+                val historicalDate = historicalRemotePath?.let {
+                    SyncRemotePathTemplate.inferDate(rule.remotePath, rule.targetName, account.name, it)
+                } ?: LocalDate.now()
+                SyncRemotePathTemplate.resolve(rule.remotePath, rule.targetName, account.name, historicalDate)
+                    .getOrNull()
+                    ?.let { rule.copy(remotePath = it) }
+                    ?: rule
+            }
+        }
+    }
+
+    private suspend fun executeRetryOperation(
+        operation: SyncOperation,
+        rulesById: Map<String, SyncRule>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        errors: MutableList<String>
+    ) {
+        val rule = rulesById[operation.ruleId]
+        if (rule == null) {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "同步规则不存在，无法重试")
+            return
+        }
+        SyncRetryOperationSafety.pathSafetyError(operation, rule.remotePath)?.let { message ->
+            errors += message
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, message)
+            return
+        }
+        if (!SyncOperationExecutor.canRun(
+                operation,
+                operationResults.associateBy { it.operation.id },
+                plan.operations.associateBy { it.id }
+            )
+        ) {
+            appendOperationResult(plan, operationResults, SyncOperationExecutor.skipBecausePrerequisiteFailed(operation))
+            return
+        }
+        runCatching {
+            when (operation.type) {
+                SyncOperationType.UPLOAD_LOCAL_TO_REMOTE -> retryUpload(operation, rule, plan, operationResults, errors)
+                SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL -> retryDownload(operation, rule, plan, operationResults, errors)
+                SyncOperationType.TRASH_LOCAL -> retryLocalTrash(operation, rule, plan, operationResults, errors)
+                SyncOperationType.TRASH_REMOTE -> retryRemoteTrash(operation, rule, plan, operationResults, errors)
+                SyncOperationType.WRITE_SNAPSHOT -> commitCurrentSnapshot(rule, plan, operationResults, errors)
+                SyncOperationType.CONFLICT_COPY -> recordRetryOperationResult(
+                    plan,
+                    operationResults,
+                    operation,
+                    SyncOperationStatus.SKIPPED,
+                    "冲突副本需要重新预览后处理"
+                )
+            }
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            val message = "重试执行失败：${error.message ?: error::class.java.simpleName}"
+            errors += message
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, message)
+        }
+    }
+
+    private suspend fun retryUpload(
+        operation: SyncOperation,
+        rule: SyncRule,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        errors: MutableList<String>
+    ) {
+        val remotePath = operation.destinationPath
+        if (remotePath.isNullOrBlank()) {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "缺少远程目标路径，无法重试上传")
+            return
+        }
+        val client = remoteClientForRetry(operation.accountId, errors) ?: run {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "账号不可用，无法重试上传")
+            return
+        }
+        if (verifyRemoteFile(client, remotePath, operation.size)) {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.SUCCESS)
+            return
+        }
+        when (rule.targetType) {
+            SyncTargetType.ALBUM -> {
+                val photo = retryAlbumPhoto(rule, operation.sourcePath, operation.displayName)
+                if (photo == null) {
+                    recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "本地照片不存在，无法重试上传")
+                    return
+                }
+                uploadPhotoToRemote(rule, client, photo, remotePath, errors, plan, operationResults)
+            }
+            SyncTargetType.LOCAL_DIRECTORY -> {
+                val localClient = retryLocalClient(rule, operation, plan, operationResults) ?: return
+                val entry = localClient.scanFiles().getOrThrow()
+                    .firstOrNull { it.relativePath == operation.sourcePath }
+                if (entry == null) {
+                    recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "本地文件不存在，无法重试上传")
+                    return
+                }
+                uploadLocalDirectoryEntry(rule, client, localClient, entry, remotePath, errors, plan, operationResults)
+            }
+        }
+    }
+
+    private suspend fun retryDownload(
+        operation: SyncOperation,
+        rule: SyncRule,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        errors: MutableList<String>
+    ) {
+        val remotePath = operation.sourcePath
+        val localPath = operation.destinationPath
+        if (remotePath.isNullOrBlank() || localPath.isNullOrBlank()) {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "缺少下载路径，无法重试")
+            return
+        }
+        if (retryLocalTargetMatches(rule, localPath, operation.size)) {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.SUCCESS)
+            return
+        }
+        val client = remoteClientForRetry(operation.accountId, errors) ?: run {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "账号不可用，无法重试下载")
+            return
+        }
+        val remote = RemoteFileEntry(remotePath, operation.displayName, isDirectory = false, size = operation.size, modifiedAt = 0L)
+        when (rule.targetType) {
+            SyncTargetType.ALBUM -> downloadRemoteToAlbum(rule, client, remote, localPath.substringAfterLast('/').ifBlank { operation.displayName }, errors, plan, operationResults)
+            SyncTargetType.LOCAL_DIRECTORY -> {
+                val localClient = retryLocalClient(rule, operation, plan, operationResults) ?: return
+                downloadRemoteToLocalDirectory(rule, client, localClient, remote, localPath, overwrite = false, errors, plan, operationResults)
+            }
+        }
+    }
+
+    private suspend fun retryLocalTrash(
+        operation: SyncOperation,
+        rule: SyncRule,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        errors: MutableList<String>
+    ) {
+        val decision = SyncSourceTrashGate.evaluate(
+            operation = operation,
+            resultsById = operationResults.associateBy { it.operation.id },
+            cancelled = cancelRequested.get(),
+            missingPlanMessage = "本地回收计划不存在：${operation.displayName}",
+            expectedOperationsById = plan.operations.associateBy { it.id }
+        )
+        decision.operationResult?.let { appendOperationResult(plan, operationResults, it) }
+        decision.errorMessage?.let { errors += it }
+        if (!decision.canTrash) return
+        when (rule.targetType) {
+            SyncTargetType.ALBUM -> {
+                val photo = retryAlbumPhoto(rule, operation.sourcePath, operation.displayName)
+                if (photo == null) {
+                    recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "本地照片不存在，无法移入回收站")
+                    return
+                }
+                val message = "手机系统回收需要重新执行完整同步预览后确认"
+                errors += message
+                recordRetryOperationResult(
+                    plan,
+                    operationResults,
+                    operation,
+                    SyncOperationStatus.FAILED,
+                    message
+                )
+            }
+            SyncTargetType.LOCAL_DIRECTORY -> {
+                val localClient = retryLocalClient(rule, operation, plan, operationResults) ?: return
+                val entry = localClient.scanFiles().getOrThrow()
+                    .firstOrNull { it.relativePath == operation.sourcePath }
+                if (entry == null) {
+                    val result = SyncLocalTrashResult.forDirectoryEntry(
+                        operation = operation,
+                        path = operation.sourcePath ?: operation.displayName,
+                        entryExists = false,
+                        movedToTrash = false
+                    )
+                    result.message?.let { errors += it }
+                    appendOperationResult(plan, operationResults, result)
+                } else {
+                    val result = moveLocalTreeToTrash(operation, rule, localClient, entry)
+                    result.message?.let { errors += it }
+                    appendOperationResult(plan, operationResults, result)
+                }
+            }
+        }
+    }
+
+    private suspend fun retryRemoteTrash(
+        operation: SyncOperation,
+        rule: SyncRule,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        errors: MutableList<String>
+    ) {
+        val remotePath = operation.sourcePath
+        if (remotePath.isNullOrBlank()) {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "缺少远程源路径，无法重试回收")
+            return
+        }
+        val decision = SyncSourceTrashGate.evaluate(
+            operation = operation,
+            resultsById = operationResults.associateBy { it.operation.id },
+            cancelled = cancelRequested.get(),
+            missingPlanMessage = formatRuleError(rule, "远程回收计划不存在：$remotePath"),
+            expectedOperationsById = plan.operations.associateBy { it.id }
+        )
+        decision.operationResult?.let { appendOperationResult(plan, operationResults, it) }
+        decision.errorMessage?.let { errors += it }
+        if (!decision.canTrash) return
+        val client = remoteClientForRetry(operation.accountId, errors) ?: run {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "账号不可用，无法重试远程回收")
+            return
+        }
+        appendRemoteTrashResult(plan, operationResults, operation, remotePath, client, errors)
+    }
+
+    private suspend fun remoteClientForRetry(accountId: String, errors: MutableList<String>): RemoteFileClient? {
+        val accountRow = accountDao.getAccount(accountId)
+        if (accountRow == null) {
+            errors += "账号不存在：$accountId"
+            return null
+        }
+        val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
+        rememberAccountName(account)
+        return remoteClientFactory.create(account)
+    }
+
+    private fun retryLocalClient(
+        rule: SyncRule,
+        operation: SyncOperation,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): LocalTreeFileClient? {
+        val treeUri = rule.localTreeUri
+        if (treeUri.isNullOrBlank()) {
+            recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "本地目录授权不存在")
+            return null
+        }
+        return LocalTreeFileClient(context, treeUri)
+    }
+
+    private suspend fun retryAlbumPhoto(rule: SyncRule, sourcePath: String?, displayName: String): PhotoItem? {
+        val albumId = rule.albumId ?: return null
+        return mediaRepository.scanAlbumForSync(albumId)
+            .getOrThrow()
+            .firstOrNull { it.displayName == sourcePath || it.displayName == displayName }
+    }
+
+    private suspend fun retryLocalTargetMatches(rule: SyncRule, destinationPath: String, size: Long): Boolean {
+        return when (rule.targetType) {
+            SyncTargetType.ALBUM -> {
+                val albumId = rule.albumId ?: return false
+                val displayName = destinationPath.substringAfterLast('/').ifBlank { destinationPath }
+                mediaRepository.scanAlbumForSync(albumId)
+                    .getOrThrow()
+                    .any { SyncLocalTransferVerifier.albumPhotoMatches(it, displayName, size) }
+            }
+            SyncTargetType.LOCAL_DIRECTORY -> {
+                val treeUri = rule.localTreeUri ?: return false
+                verifyLocalTreeFile(LocalTreeFileClient(context, treeUri), destinationPath, size)
+            }
+        }
+    }
+
+    private fun recordRetryOperationResult(
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        operation: SyncOperation,
+        status: SyncOperationStatus,
+        message: String? = null
+    ) {
+        appendOperationResult(plan, operationResults, SyncOperationResult(operation, status, message))
+    }
+
+
+    private suspend fun previewRules(
+        rules: List<SyncRule>,
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap()
+    ): SyncPreview {
+        return try {
+            val executionRules = resolveRulesForExecution(rules)
+            SyncPreviewBuilder.fromPlan(
+                rules = rules,
+                plan = buildExecutionPlan(executionRules, conflictPolicies),
+                safetySettings = SyncSafetyPreferences.get(context),
+                conflictPolicies = conflictPolicies
+            )
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            SyncPreviewBuilder.failed(rules, unexpectedErrorMessage("生成同步预览失败", error))
+        }
+    }
+
+    private suspend fun resolveRulesForExecution(rules: List<SyncRule>): List<SyncRule> = rules.map { rule ->
+        val accountRow = accountDao.getAccount(rule.accountId) ?: return@map rule
+        val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
+        rememberAccountName(account)
+        SyncRemotePathTemplate.resolve(
+            template = rule.remotePath,
+            albumName = rule.targetName,
+            accountName = account.name
+        ).getOrNull()?.let { resolvedPath -> rule.copy(remotePath = resolvedPath) } ?: rule
+    }
+
+    private suspend fun buildExecutionPlan(
+        rules: List<SyncRule>,
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap()
+    ): SyncExecutionPlan {
+        val operations = mutableListOf<SyncOperation>()
+        val warnings = mutableListOf<String>()
+        val errors = mutableListOf<SyncPlanError>()
+        val uploadOperationsByRule = mutableMapOf<String, List<SyncOperation>>()
+        val ruleById = rules.associateBy { it.id }
+        val plannedRules = mutableListOf<SyncRule>()
+        val protectedItemCountsByRule = mutableMapOf<String, Int>()
+
+        rules.forEach { rule ->
+            val operationStartIndex = operations.size
+            val accountRow = accountDao.getAccount(rule.accountId)
+            if (accountRow == null) {
+                errors += SyncPlanError(
+                    accountId = rule.accountId,
+                    targetId = rule.targetId,
+                    ruleId = rule.id,
+                    operationType = null,
+                    fileName = null,
+                    message = "账号不存在：${rule.accountId}",
+                    targetName = rule.targetName
+                )
                 return@forEach
             }
             val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
+            rememberAccountName(account)
+            val healthCheck = SyncRuleHealthChecker.check(
+                rule = rule,
+                accountName = account.name,
+                hasPersistedLocalTreePermission = hasPersistedLocalTreePermission(rule.localTreeUri)
+            )
+            warnings += healthCheck.warnings
+            if (healthCheck.errors.isNotEmpty()) {
+                errors += healthCheck.errors
+                return@forEach
+            }
+            val localScan = localPreviewMap(rule)
+            if (localScan.isFailure) {
+                errors += SyncPlanError(
+                    accountId = rule.accountId,
+                    targetId = rule.targetId,
+                    ruleId = rule.id,
+                    operationType = null,
+                    fileName = rule.targetName,
+                    message = localScan.exceptionOrNull()?.message ?: "本地照片或目录扫描失败",
+                    accountName = account.name,
+                    targetName = rule.targetName
+                )
+                return@forEach
+            }
+            val local = localScan.getOrThrow()
+            if (hasUnsafeRemotePathSegments(rule.remotePath)) {
+                errors += SyncPlanError(
+                    accountId = rule.accountId,
+                    targetId = rule.targetId,
+                    ruleId = rule.id,
+                    operationType = null,
+                    fileName = rule.remotePath,
+                    message = "远程路径不能包含 . 或 .. 相对路径段",
+                    accountName = account.name,
+                    targetName = rule.targetName
+                )
+                return@forEach
+            }
+            if (RemoteTrashPath.isTrashPath(rule.remotePath)) {
+                errors += SyncPlanError(
+                    accountId = rule.accountId,
+                    targetId = rule.targetId,
+                    ruleId = rule.id,
+                    operationType = null,
+                    fileName = rule.remotePath,
+                    message = "远程路径不能位于 .slidebox_trash 回收目录",
+                    accountName = account.name,
+                    targetName = rule.targetName
+                )
+                return@forEach
+            }
             val client = remoteClientFactory.create(account)
+            SyncRemoteDirectoryPreflight.verifyAvailable(client, rule, account.name)?.let { error ->
+                errors += error
+                return@forEach
+            }
             val remoteFilesResult = remoteFilesForRule(rule, client)
             if (remoteFilesResult.isFailure) {
-                errors += remoteFilesResult.exceptionOrNull()?.message ?: "远程目录扫描失败：${rule.remotePath}"
+                errors += SyncPlanError(
+                    accountId = rule.accountId,
+                    targetId = rule.targetId,
+                    ruleId = rule.id,
+                    operationType = null,
+                    fileName = rule.remotePath,
+                    message = remoteFilesResult.exceptionOrNull()?.message ?: "远程目录扫描失败",
+                    accountName = account.name,
+                    targetName = rule.targetName
+                )
                 return@forEach
             }
             val remoteFiles = remoteFilesResult.getOrDefault(emptyList())
             val remoteByKey = remoteFiles.associateBy { relativeRemotePath(rule, it.path) }
-            val previous = fileStateDao.getStatesForRule(rule.id).associateBy { it.localKey ?: relativeRemotePath(rule, it.remotePath) }
+            val previousStates = fileStateDao.getStatesForRule(rule.id)
+            val previousIndex = SyncSnapshotIndex.build(
+                states = previousStates,
+                localKey = { it.localKey },
+                remotePath = { it.remotePath },
+                remoteRelativePath = { path -> relativeRemotePath(rule, path) },
+                isRemotePathInScope = { path -> SyncPathRules.isRemotePathUnderRoot(rule.remotePath, path) }
+            )
+            val previous = previousIndex.primaryByKey
+            val previousLookup = previousIndex.lookupByKey
+            protectedItemCountsByRule[rule.id] = when (rule.mode) {
+                SyncMode.PHONE_TO_REMOTE_BACKUP -> local.size
+                SyncMode.REMOTE_TO_PHONE_BACKUP -> remoteFiles.size
+                SyncMode.PHONE_TO_REMOTE_MOVE -> local.size
+                SyncMode.REMOTE_TO_PHONE_MOVE -> remoteFiles.size
+                SyncMode.TWO_WAY -> maxOf(previousLookup.size, remoteFiles.size, local.size)
+            }
             when (rule.mode) {
+                SyncMode.PHONE_TO_REMOTE_BACKUP -> {
+                    val occupiedRemoteKeys = remoteByKey.keys.toMutableSet()
+                    local.values.forEach { localEntry ->
+                        val alreadyBackedUp = previousStates.any { state ->
+                            state.localKey == localEntry.key &&
+                                state.size == localEntry.size &&
+                                state.modifiedAt == localEntry.modifiedAt &&
+                                remoteFiles.any { remote ->
+                                    normalizeRemotePath(remote.path) == normalizeRemotePath(state.remotePath) &&
+                                        remote.size == localEntry.size
+                                }
+                        }
+                        if (!alreadyBackedUp) {
+                            val destinationKey = if (localEntry.key !in occupiedRemoteKeys) {
+                                localEntry.key
+                            } else {
+                                SyncBackupPolicy.conflictPath(
+                                    sourcePath = localEntry.key,
+                                    modifiedAt = localEntry.modifiedAt,
+                                    occupiedPaths = occupiedRemoteKeys
+                                )
+                            }
+                            occupiedRemoteKeys += destinationKey
+                            operations += planUpload(
+                                rule,
+                                localEntry,
+                                childRemotePath(rule.remotePath, destinationKey)
+                            )
+                        }
+                    }
+                }
+                SyncMode.REMOTE_TO_PHONE_BACKUP -> {
+                    val occupiedLocalKeys = local.keys.toMutableSet()
+                    remoteFiles.forEach { remote ->
+                        val sourceKey = if (rule.targetType == SyncTargetType.ALBUM) {
+                            remote.name
+                        } else {
+                            relativeRemotePath(rule, remote.path).ifBlank { remote.name }
+                        }
+                        val alreadyBackedUp = previousStates.any { state ->
+                            normalizeRemotePath(state.remotePath) == normalizeRemotePath(remote.path) &&
+                                state.size == remote.size &&
+                                state.modifiedAt == remote.modifiedAt &&
+                                state.localKey?.let { localKey ->
+                                    local[localKey]?.size == remote.size
+                                } == true
+                        }
+                        if (!alreadyBackedUp) {
+                            val destinationKey = if (sourceKey !in occupiedLocalKeys) {
+                                sourceKey
+                            } else {
+                                SyncBackupPolicy.conflictPath(
+                                    sourcePath = sourceKey,
+                                    modifiedAt = remote.modifiedAt,
+                                    occupiedPaths = occupiedLocalKeys
+                                )
+                            }
+                            occupiedLocalKeys += destinationKey
+                            operations += planDownload(rule, remote, destinationKey)
+                        }
+                    }
+                }
                 SyncMode.PHONE_TO_REMOTE_MOVE -> {
-                    val count = localItemCount(rule)
-                    uploads += count
-                    if (previewPhoneMoveTrashTargets.add(rule.targetId)) localTrash += count
+                    val uploads = local.values.map { localEntry ->
+                        SyncOperation(
+                            type = SyncOperationType.UPLOAD_LOCAL_TO_REMOTE,
+                            riskType = SyncRiskType.COPY,
+                            ruleId = rule.id,
+                            accountId = rule.accountId,
+                            accountName = accountDisplayName(rule.accountId),
+                            targetId = rule.targetId,
+                            targetName = rule.targetName,
+                            sourcePath = localEntry.key,
+                            destinationPath = childRemotePath(rule.remotePath, localEntry.key),
+                            displayName = localEntry.displayName,
+                            size = localEntry.size,
+                            sourceModifiedAt = localEntry.modifiedAt
+                        )
+                    }
+                    uploadOperationsByRule[rule.id] = uploads
+                    operations += uploads
                 }
                 SyncMode.REMOTE_TO_PHONE_MOVE -> {
-                    downloads += remoteFiles.size
-                    remoteTrash += remoteFiles.size
+                    remoteFiles.forEach { remote ->
+                        val download = SyncOperation(
+                            type = SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL,
+                            riskType = SyncRiskType.COPY,
+                            ruleId = rule.id,
+                            accountId = rule.accountId,
+                            accountName = accountDisplayName(rule.accountId),
+                            targetId = rule.targetId,
+                            targetName = rule.targetName,
+                            sourcePath = remote.path,
+                            destinationPath = relativeRemotePath(rule, remote.path).ifBlank { remote.name },
+                            displayName = remote.name,
+                            size = remote.size,
+                            sourceModifiedAt = remote.modifiedAt
+                        )
+                        operations += download
+                        operations += download.copy(
+                            id = UUID.randomUUID().toString(),
+                            type = SyncOperationType.TRASH_REMOTE,
+                            riskType = SyncRiskType.SOURCE_TRASH,
+                            sourcePath = remote.path,
+                            destinationPath = null,
+                            prerequisiteOperationIds = setOf(download.id)
+                        )
+                    }
                 }
                 SyncMode.TWO_WAY -> {
-                    val local = localPreviewMap(rule)
                     val processedKeys = mutableSetOf<String>()
+                    var conflictsForRule = 0
                     previous.forEach { (oldKey, oldState) ->
                         val localOld = local[oldKey]
                         val remoteOld = remoteByKey[oldKey]
                         if (localOld != null && remoteOld == null) {
                             val renamedRemote = remoteByKey.entries.firstOrNull { (newKey, remote) ->
-                                newKey !in previous && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(remote.size, null, oldState.size, oldState.contentHash)
+                                newKey !in previousLookup && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(remote.size, null, oldState.size, oldState.contentHash)
                             }
                             if (renamedRemote != null) {
-                                downloads++
-                                localTrash++
+                                val download = planDownload(rule, renamedRemote.value, renamedRemote.key)
+                                operations += download
+                                operations += planLocalTrash(
+                                    rule,
+                                    oldKey,
+                                    localOld.displayName,
+                                    localOld.size,
+                                    sourceModifiedAt = localOld.modifiedAt,
+                                    prerequisites = setOf(download.id)
+                                )
                                 processedKeys += oldKey
                                 processedKeys += renamedRemote.key
                             }
                         } else if (localOld == null && remoteOld != null) {
                             val renamedLocal = local.entries.firstOrNull { (newKey, localInfo) ->
-                                newKey !in previous && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(localInfo.size, null, oldState.size, oldState.contentHash)
+                                newKey !in previousLookup && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(localInfo.size, null, oldState.size, oldState.contentHash)
                             }
                             if (renamedLocal != null) {
-                                uploads++
-                                remoteTrash++
+                                val upload = planUpload(rule, renamedLocal.value, childRemotePath(rule.remotePath, renamedLocal.key))
+                                operations += upload
+                                operations += planRemoteTrash(rule, remoteOld, setOf(upload.id))
                                 processedKeys += oldKey
                                 processedKeys += renamedLocal.key
                             }
                         }
                     }
-                    val keys = (local.keys + remoteByKey.keys + previous.keys).toSortedSet()
+                    val keys = (local.keys + remoteByKey.keys + previousLookup.keys).toSortedSet()
                     keys.filterNot { it in processedKeys }.forEach { key ->
                         val localInfo = local[key]
                         val remoteInfo = remoteByKey[key]
-                        val old = previous[key]
+                        val old = previousLookup[key]
                         when {
-                            localInfo != null && remoteInfo == null && old == null -> uploads++
-                            localInfo == null && remoteInfo != null && old == null -> downloads++
-                            localInfo != null && remoteInfo == null && old != null -> localTrash++
-                            localInfo == null && remoteInfo != null && old != null -> remoteTrash++
+                            localInfo != null && remoteInfo == null && old == null -> operations += planUpload(rule, localInfo, childRemotePath(rule.remotePath, key))
+                            localInfo == null && remoteInfo != null && old == null -> operations += planDownload(rule, remoteInfo, key)
+                            localInfo != null && remoteInfo == null && old != null -> operations += planLocalTrash(
+                                rule,
+                                key,
+                                localInfo.displayName,
+                                localInfo.size,
+                                sourceModifiedAt = localInfo.modifiedAt
+                            )
+                            localInfo == null && remoteInfo != null && old != null -> operations += planRemoteTrash(rule, remoteInfo)
                             localInfo != null && remoteInfo != null -> when (SyncChangePlanner.decide(
                                 targetType = rule.targetType,
                                 localSize = localInfo.size,
@@ -248,171 +1460,1922 @@ class SyncRepository(
                                 oldSize = old?.size,
                                 oldModifiedAt = old?.modifiedAt
                             )) {
-                                SyncChangeDecision.UPLOAD_LOCAL -> uploads++
-                                SyncChangeDecision.DOWNLOAD_REMOTE -> downloads++
+                                SyncChangeDecision.UPLOAD_LOCAL -> operations += planUpload(rule, localInfo, remoteInfo.path)
+                                SyncChangeDecision.DOWNLOAD_REMOTE -> operations += planDownload(rule, remoteInfo, key)
                                 SyncChangeDecision.DOWNLOAD_REMOTE_AND_TRASH_LOCAL -> {
-                                    downloads++
-                                    localTrash++
+                                    val download = planDownload(rule, remoteInfo, key)
+                                    operations += download
+                                    operations += planLocalTrash(
+                                        rule,
+                                        key,
+                                        localInfo.displayName,
+                                        localInfo.size,
+                                        sourceModifiedAt = localInfo.modifiedAt,
+                                        prerequisites = setOf(download.id)
+                                    )
                                 }
                                 SyncChangeDecision.DOWNLOAD_CONFLICT_COPY -> {
-                                    conflicts++
-                                    downloads++
-                                    uploads++
+                                    conflictsForRule++
+                                    val conflictMarker = planConflict(rule, key)
+                                    operations += conflictMarker
+                                    when (conflictPolicyFor(rule, key, conflictPolicies).toResolution()) {
+                                        SyncConflictResolution.KEEP_BOTH -> {
+                                            val conflictTimestamp = maxOf(localInfo.modifiedAt, remoteInfo.modifiedAt)
+                                            operations += planDownload(
+                                                rule,
+                                                remoteInfo,
+                                                SyncPathRules.conflictPath(key, "remote", conflictTimestamp)
+                                            )
+                                            operations += planUpload(
+                                                rule,
+                                                localInfo,
+                                                childRemotePath(
+                                                    rule.remotePath,
+                                                    SyncPathRules.conflictPath(key, "local", conflictTimestamp)
+                                                )
+                                            )
+                                        }
+                                        SyncConflictResolution.PREFER_LOCAL -> {
+                                            operations += planUpload(rule, localInfo, remoteInfo.path)
+                                        }
+                                        SyncConflictResolution.PREFER_REMOTE -> {
+                                            val download = planDownload(rule, remoteInfo, key)
+                                            operations += download
+                                            if (rule.targetType == SyncTargetType.ALBUM) {
+                                                operations += planLocalTrash(
+                                                    rule,
+                                                    key,
+                                                    localInfo.displayName,
+                                                    localInfo.size,
+                                                    sourceModifiedAt = localInfo.modifiedAt,
+                                                    prerequisites = setOf(download.id)
+                                                )
+                                            }
+                                        }
+                                        SyncConflictResolution.SKIP -> Unit
+                                    }
                                 }
                                 SyncChangeDecision.NONE -> Unit
                             }
                         }
                     }
-                    if (conflicts > 0) warnings += "检测到 $conflicts 个双端变化冲突，将保留两份"
+                    if (conflictsForRule > 0) {
+                        warnings += conflictPolicyWarning(rule, conflictsForRule, conflictPolicies)
+                    }
                 }
             }
+            SyncRemoteDirectoryPreflight.requiredWriteDirectories(operations.drop(operationStartIndex)).forEach { target ->
+                SyncRemoteDirectoryPreflight.verifyWritable(client, target)?.let { error ->
+                    errors += error
+                }
+            }
+            SyncRemoteTrashPreflight.requiredTrashDirectories(operations.drop(operationStartIndex)).forEach { target ->
+                SyncRemoteTrashPreflight.verifyWritable(client, target)?.let { error ->
+                    errors += error
+                }
+            }
+            plannedRules += rule
         }
-        return SyncPreview(
-            accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.first().accountId else null,
-            targetId = if (rules.map { it.targetId }.distinct().size == 1) rules.first().targetId else null,
-            summary = SyncPlanSummary(uploads = uploads, downloads = downloads, localTrash = localTrash, remoteTrash = remoteTrash, conflicts = conflicts),
+
+        operations += SyncPlanSafety.localTrashOperationsAfterAllUploads(uploadOperationsByRule, ruleById)
+        operations += plannedRules.map { planSnapshot(it) }
+        errors += SyncPlanSafety.duplicateOperationIdErrors(operations)
+        errors += SyncPlanSafety.duplicateCopyDestinationErrors(operations)
+        errors += SyncPlanSafety.localPathOperationErrors(operations)
+        errors += SyncPlanSafety.remoteFilePathOperationErrors(operations)
+        errors += SyncPlanSafety.remoteUnsafePathOperationErrors(operations)
+        errors += SyncPlanSafety.remoteTrashPathOperationErrors(operations)
+        errors += SyncPlanSafety.singleDirectionTrashPrerequisiteErrors(operations, ruleById)
+        errors += SyncBackupPolicy.destructiveOperationErrors(
+            SyncExecutionPlan(
+                operations = operations,
+                ruleModesById = ruleById.mapValues { it.value.mode }
+            )
+        )
+        errors += SyncPlanSafety.unsupportedLocalMediaTrashErrors(
+            operations = operations,
+            ruleById = ruleById,
+            supportsRecoverableLocalMediaTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        )
+        return SyncExecutionPlan(
+            operations = operations,
             warnings = warnings,
-            errors = errors
+            errors = errors,
+            ruleModesById = ruleById.mapValues { it.value.mode },
+            protectedItemCount = protectedItemCountsByRule.values.sum(),
+            protectedItemCountsByRule = protectedItemCountsByRule
         )
     }
 
-    private suspend fun syncRules(rules: List<SyncRule>): SyncRunResult = withContext(Dispatchers.IO) {
+    private fun updateNoRuleFailureProgress(targetName: String, message: String) {
+        _syncProgress.value = SyncProgress(
+            currentTargetName = targetName,
+            phase = SyncProgressPhase.FAILED,
+            completedOps = 0,
+            totalOps = 0,
+            completedBytes = 0L,
+            totalBytes = 0L,
+            currentFileName = message,
+            canCancel = false
+        )
+    }
+
+    private fun unexpectedErrorMessage(prefix: String, error: Throwable): String =
+        "$prefix：${error.message ?: error::class.java.simpleName}"
+
+    private fun rememberAccountName(account: SyncAccount) {
+        accountNamesById[account.id] = account.name
+    }
+
+    private fun accountDisplayName(accountId: String): String =
+        SyncProgressIdentity.accountDisplayName(accountId, accountNamesById)
+
+    private fun formatRuleError(rule: SyncRule, message: String): String =
+        SyncRuleErrorFormatter.format(rule, accountNamesById, message)
+
+    private fun conflictPolicyWarning(
+        rule: SyncRule,
+        count: Int,
+        conflictPolicies: Map<String, SyncConflictPolicy>
+    ): String = if (conflictPolicies.keys.any { it.startsWith("${rule.id}\u0000") }) {
+        "检测到 $count 个双端变化冲突，已为本次同步应用逐文件选择"
+    } else {
+        "检测到 $count 个双端变化冲突，处理策略：${rule.conflictPolicy.toDisplayLabel()}"
+    }
+
+    private fun conflictPolicyFor(
+        rule: SyncRule,
+        relativePath: String,
+        conflictPolicies: Map<String, SyncConflictPolicy>
+    ): SyncConflictPolicy = SyncConflictSelection.resolve(
+        ruleId = rule.id,
+        relativePath = relativePath,
+        defaultPolicy = rule.conflictPolicy,
+        selections = conflictPolicies
+    )
+
+    private fun updateProgress(
+        phase: SyncProgressPhase,
+        rules: List<SyncRule>,
+        completedOps: Int,
+        totalOps: Int,
+        completedBytes: Long,
+        totalBytes: Long,
+        currentFileName: String?,
+        canCancel: Boolean = true
+    ) {
+        val first = rules.firstOrNull()
+        _syncProgress.value = SyncProgress(
+            currentTargetName = if (rules.map { it.targetName }.distinct().size == 1) first?.targetName else null,
+            currentAccountName = null,
+            phase = phase,
+            completedOps = completedOps,
+            totalOps = totalOps,
+            completedBytes = completedBytes,
+            totalBytes = totalBytes,
+            currentFileName = currentFileName,
+            canCancel = canCancel
+        )
+    }
+
+    private fun updateRuleProgress(
+        phase: SyncProgressPhase,
+        rule: SyncRule,
+        completedOps: Int,
+        currentFileName: String?
+    ) {
+        val current = _syncProgress.value
+        _syncProgress.value = (current ?: SyncProgress()).copy(
+            currentTargetName = rule.targetName,
+            currentAccountName = SyncProgressIdentity.accountDisplayName(rule.accountId, accountNamesById),
+            phase = phase,
+            completedOps = completedOps,
+            currentFileName = currentFileName,
+            canCancel = true
+        )
+    }
+
+    private fun isCancellationRequested(errors: MutableList<String>): Boolean {
+        if (!cancelRequested.get()) return false
+        if ("同步已取消" !in errors) errors += "同步已取消"
+        return true
+    }
+
+    private fun findPlanOperation(
+        plan: SyncExecutionPlan,
+        rule: SyncRule,
+        type: SyncOperationType,
+        sourcePath: String?,
+        destinationPath: String?
+    ): SyncOperation? = SyncOperationMatcher.find(
+        operations = plan.operations,
+        ruleId = rule.id,
+        targetId = null,
+        type = type,
+        sourcePath = sourcePath,
+        destinationPath = destinationPath
+    )
+
+    private fun findTargetPlanOperation(
+        plan: SyncExecutionPlan,
+        targetId: String,
+        type: SyncOperationType,
+        sourcePath: String?,
+        destinationPath: String?
+    ): SyncOperation? = plan.operations.firstOrNull { operation ->
+        operation.targetId == targetId &&
+            operation.type == type &&
+            (sourcePath == null || operation.sourcePath == sourcePath) &&
+            (destinationPath == null || operation.destinationPath == destinationPath)
+    }
+
+    private fun recordOperationResult(
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        rule: SyncRule,
+        type: SyncOperationType,
+        sourcePath: String?,
+        destinationPath: String?,
+        status: SyncOperationStatus,
+        message: String? = null
+    ) {
+        val operation = findPlanOperation(plan, rule, type, sourcePath, destinationPath) ?: return
+        appendOperationResult(plan, operationResults, SyncOperationResult(operation, status, message))
+    }
+
+    private fun appendOperationResult(
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        result: SyncOperationResult
+    ) {
+        if (result.operation !in plan.operations) return
+        if (!SyncOperationResultMerger.addOrReplace(operationResults, result)) return
+        val current = _syncProgress.value
+        if (current != null) {
+            _syncProgress.value = current.copy(
+                completedOps = SyncProgressCalculator.completedOps(operationResults),
+                completedBytes = SyncProgressCalculator.completedBytes(operationResults),
+                totalOps = plan.operations.size,
+                totalBytes = plan.operations.sumOf { it.size }
+            )
+        }
+    }
+
+    private suspend fun uploadLocalDirectoryEntry(
+        rule: SyncRule,
+        client: RemoteFileClient,
+        localClient: LocalTreeFileClient,
+        entry: LocalTreeFileEntry,
+        remotePath: String,
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): Boolean {
+        if (isCancellationRequested(errors)) return false
+        updateRuleProgress(SyncProgressPhase.UPLOADING, rule, _syncProgress.value?.completedOps ?: 0, entry.relativePath)
+        val input = localClient.openInput(entry)
+        if (input == null) {
+            val message = "无法读取：${entry.relativePath}"
+            errors += message
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, entry.relativePath, remotePath, SyncOperationStatus.FAILED, message)
+            return false
+        }
+        val upload = input.use { client.upload(remotePath, it, entry.size) }
+        return if (upload.isSuccess && verifyRemoteFile(client, remotePath, entry.size)) {
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, entry.relativePath, remotePath, SyncOperationStatus.SUCCESS)
+            true
+        } else {
+            val message = upload.exceptionOrNull()?.message ?: "上传校验失败：${entry.relativePath}"
+            errors += message
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, entry.relativePath, remotePath, SyncOperationStatus.FAILED, message)
+            false
+        }
+    }
+
+    private suspend fun downloadRemoteToLocalDirectory(
+        rule: SyncRule,
+        client: RemoteFileClient,
+        localClient: LocalTreeFileClient,
+        remote: RemoteFileEntry,
+        localPath: String,
+        overwrite: Boolean,
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): String? {
+        if (isCancellationRequested(errors)) return null
+        updateRuleProgress(SyncProgressPhase.DOWNLOADING, rule, _syncProgress.value?.completedOps ?: 0, remote.name)
+        val input = client.download(remote.path).getOrNull()
+        if (input == null) {
+            val message = "下载失败：${remote.path}"
+            errors += message
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, localPath, SyncOperationStatus.FAILED, message)
+            return null
+        }
+        val writtenPath = input.use {
+            if (overwrite) {
+                if (localClient.writeFile(localPath, it)) localPath else null
+            } else {
+                localClient.writeNewFile(localPath, it)
+            }
+        }
+        return if (writtenPath != null && verifyLocalTreeFile(localClient, writtenPath, remote.size)) {
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, writtenPath, SyncOperationStatus.SUCCESS)
+            writtenPath
+        } else {
+            val message = "写入本地目录校验失败：$localPath"
+            errors += message
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, localPath, SyncOperationStatus.FAILED, message)
+            null
+        }
+    }
+
+    private suspend fun trashLocalDirectoryEntry(
+        rule: SyncRule,
+        localClient: LocalTreeFileClient,
+        entry: LocalTreeFileEntry,
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): Boolean {
+        if (isCancellationRequested(errors)) return false
+        val operation = findPlanOperation(plan, rule, SyncOperationType.TRASH_LOCAL, entry.relativePath, null)
+        val trashDecision = SyncSourceTrashGate.evaluate(
+            operation = operation,
+            resultsById = operationResults.associateBy { it.operation.id },
+            cancelled = false,
+            missingPlanMessage = formatRuleError(rule, "本地回收计划不存在：${entry.relativePath}"),
+            expectedOperationsById = plan.operations.associateBy { it.id }
+        )
+        trashDecision.errorMessage?.let { errors += it }
+        trashDecision.operationResult?.let { appendOperationResult(plan, operationResults, it) }
+        if (!trashDecision.canTrash || operation == null) return false
+        updateRuleProgress(SyncProgressPhase.TRASHING_LOCAL, rule, _syncProgress.value?.completedOps ?: 0, entry.relativePath)
+        val result = moveLocalTreeToTrash(operation, rule, localClient, entry)
+        result.message?.let { errors += it }
+        appendOperationResult(plan, operationResults, result)
+        return result.status == SyncOperationStatus.SUCCESS
+    }
+
+    private suspend fun trashRemoteEntry(
+        rule: SyncRule,
+        client: RemoteFileClient,
+        remote: RemoteFileEntry,
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): Boolean {
+        if (isCancellationRequested(errors)) return false
+        val operation = findPlanOperation(plan, rule, SyncOperationType.TRASH_REMOTE, remote.path, null)
+        val trashDecision = SyncSourceTrashGate.evaluate(
+            operation = operation,
+            resultsById = operationResults.associateBy { it.operation.id },
+            cancelled = false,
+            missingPlanMessage = formatRuleError(rule, "远程回收计划不存在：${remote.path}"),
+            expectedOperationsById = plan.operations.associateBy { it.id }
+        )
+        trashDecision.errorMessage?.let { errors += it }
+        trashDecision.operationResult?.let { appendOperationResult(plan, operationResults, it) }
+        if (!trashDecision.canTrash || operation == null) return false
+        updateRuleProgress(SyncProgressPhase.TRASHING_REMOTE, rule, _syncProgress.value?.completedOps ?: 0, remote.name)
+        val result = moveRemoteToTrash(operation, client, remote.path)
+        result.message?.let { errors += it }
+        appendOperationResult(plan, operationResults, result)
+        return result.status == SyncOperationStatus.SUCCESS
+    }
+
+    private suspend fun appendRemoteTrashResult(
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        operation: SyncOperation,
+        remotePath: String,
+        client: RemoteFileClient,
+        errors: MutableList<String>
+    ): SyncOperationResult {
+        val result = moveRemoteToTrash(operation, client, remotePath)
+        result.message?.let { errors += it }
+        appendOperationResult(plan, operationResults, result)
+        return result
+    }
+
+    private suspend fun moveRemoteToTrash(
+        operation: SyncOperation,
+        client: RemoteFileClient,
+        remotePath: String
+    ): SyncOperationResult {
+        val record = prepareTrashRecord(
+            operation = operation,
+            side = SyncTrashSide.REMOTE,
+            originalPath = remotePath,
+            treeUri = null
+        ).getOrElse { error ->
+            return SyncOperationResult(
+                operation,
+                SyncOperationStatus.FAILED,
+                "无法登记远程回收操作，源文件已保留：${error.message ?: remotePath}"
+            )
+        }
+        if (record.statusValue() == SyncTrashStatus.AVAILABLE && !record.trashPath.isNullOrBlank()) {
+            return SyncOperationResult(operation, SyncOperationStatus.SUCCESS)
+        }
+        val move = client.moveToTrashTracked(remotePath)
+        val moved = move.getOrNull()
+        if (moved == null) {
+            markTrashRecordFailed(record, move.exceptionOrNull()?.message ?: "远程回收失败")
+            return SyncRemoteTrashResult.forRemoteEntry(operation, remotePath, movedToTrash = false)
+        }
+        val completed = completeTrashRecord(record, moved.trashPath)
+        if (completed.isSuccess) {
+            return SyncRemoteTrashResult.forRemoteEntry(operation, remotePath, movedToTrash = true)
+        }
+        val recordError = completed.exceptionOrNull()?.message ?: moved.trashPath
+        val rollback = client.restoreFromTrash(
+            trashPath = moved.trashPath,
+            destinationPath = remotePath,
+            conflictPolicy = TrashRestoreConflictPolicy.KEEP_BOTH
+        )
+        markTrashRecordFailed(
+            record,
+            if (rollback.isSuccess) "回收记录失败，已恢复源文件：$recordError" else "回收记录及回滚均失败：$recordError"
+        )
+        return SyncOperationResult(
+            operation,
+            SyncOperationStatus.FAILED,
+            if (rollback.isSuccess) {
+                "远程回收记录失败，源文件已恢复：$recordError"
+            } else {
+                "远程文件已移入回收目录，但记录和回滚均失败：$recordError"
+            }
+        )
+    }
+
+    private suspend fun moveLocalTreeToTrash(
+        operation: SyncOperation,
+        rule: SyncRule,
+        client: LocalTreeFileClient,
+        entry: LocalTreeFileEntry
+    ): SyncOperationResult {
+        val record = prepareTrashRecord(
+            operation = operation,
+            side = SyncTrashSide.LOCAL_TREE,
+            originalPath = entry.relativePath,
+            treeUri = rule.localTreeUri
+        ).getOrElse { error ->
+            return SyncOperationResult(
+                operation,
+                SyncOperationStatus.FAILED,
+                "无法登记本地回收操作，源文件已保留：${error.message ?: entry.relativePath}"
+            )
+        }
+        if (record.statusValue() == SyncTrashStatus.AVAILABLE && !record.trashPath.isNullOrBlank()) {
+            return SyncOperationResult(operation, SyncOperationStatus.SUCCESS)
+        }
+        val move = client.moveToTrashTracked(entry)
+        val moved = move.getOrNull()
+        if (moved == null) {
+            markTrashRecordFailed(record, move.exceptionOrNull()?.message ?: "本地回收失败")
+            return SyncLocalTrashResult.forDirectoryEntry(
+                operation = operation,
+                path = entry.relativePath,
+                entryExists = true,
+                movedToTrash = false
+            )
+        }
+        val completed = completeTrashRecord(record, moved.trashPath)
+        if (completed.isSuccess) {
+            return SyncLocalTrashResult.forDirectoryEntry(
+                operation = operation,
+                path = entry.relativePath,
+                entryExists = true,
+                movedToTrash = true
+            )
+        }
+        val recordError = completed.exceptionOrNull()?.message ?: moved.trashPath
+        val rollback = client.restoreFromTrash(
+            trashPath = moved.trashPath,
+            destinationPath = entry.relativePath,
+            conflictPolicy = TrashRestoreConflictPolicy.KEEP_BOTH
+        )
+        markTrashRecordFailed(
+            record,
+            if (rollback.isSuccess) "回收记录失败，已恢复源文件：$recordError" else "回收记录及回滚均失败：$recordError"
+        )
+        return SyncOperationResult(
+            operation,
+            SyncOperationStatus.FAILED,
+            if (rollback.isSuccess) {
+                "本地回收记录失败，源文件已恢复：$recordError"
+            } else {
+                "本地文件已移入回收目录，但记录和回滚均失败：$recordError"
+            }
+        )
+    }
+
+    private suspend fun prepareTrashRecord(
+        operation: SyncOperation,
+        side: SyncTrashSide,
+        originalPath: String,
+        treeUri: String?,
+        trashPath: String? = null,
+        authorizationBatchId: String? = null,
+        initialStatus: SyncTrashStatus = SyncTrashStatus.MOVING
+    ): Result<SyncTrashRecordEntity> = runCatching {
+        val existing = trashDao.getByOperationId(operation.id)
+        if (existing?.statusValue() in setOf(SyncTrashStatus.RESTORED, SyncTrashStatus.PURGED)) {
+            error("旧回收操作已经结束，拒绝再次执行")
+        }
+        if (existing?.statusValue() == SyncTrashStatus.AVAILABLE && !existing.trashPath.isNullOrBlank()) {
+            return@runCatching existing
+        }
+        val now = System.currentTimeMillis()
+        val record = SyncTrashRecordEntity(
+            id = existing?.id ?: operation.id,
+            operationId = operation.id,
+            authorizationBatchId = authorizationBatchId,
+            logId = existing?.logId,
+            side = side.name,
+            accountId = operation.accountId,
+            accountName = operation.accountName,
+            ruleId = operation.ruleId,
+            ruleName = operation.targetName,
+            targetId = operation.targetId,
+            targetName = operation.targetName,
+            treeUri = treeUri,
+            originalPath = originalPath,
+            trashPath = trashPath,
+            restoredPath = null,
+            displayName = operation.displayName,
+            size = operation.size,
+            contentHash = null,
+            status = initialStatus.name,
+            createdAt = existing?.createdAt ?: now,
+            trashedAt = null,
+            expiresAt = null,
+            restoredAt = null,
+            purgedAt = null,
+            updatedAt = now,
+            lastError = null
+        )
+        trashDao.upsert(record)
+        record
+    }
+
+    private suspend fun completeTrashRecord(
+        record: SyncTrashRecordEntity,
+        trashPath: String
+    ): Result<SyncTrashRecordEntity> = runCatching {
+        val now = System.currentTimeMillis()
+        val settings = SyncSafetyPreferences.get(context)
+        val completed = record.copy(
+            trashPath = trashPath,
+            status = SyncTrashStatus.AVAILABLE.name,
+            trashedAt = now,
+            expiresAt = if (record.sideValue() == SyncTrashSide.LOCAL_MEDIA) null else retentionExpiry(now, settings),
+            updatedAt = now,
+            lastError = null
+        )
+        trashDao.upsert(completed)
+        completed
+    }
+
+    private suspend fun markTrashRecordFailed(record: SyncTrashRecordEntity, message: String) {
+        runCatching {
+            trashDao.upsert(
+                record.copy(
+                    status = SyncTrashStatus.FAILED.name,
+                    updatedAt = System.currentTimeMillis(),
+                    lastError = message
+                )
+            )
+        }
+    }
+
+    private suspend fun prepareMediaTrashBatch(
+        @Suppress("UNUSED_PARAMETER") rule: SyncRule,
+        photos: List<PhotoItem>,
+        operationsByPhoto: Map<PhotoItem, SyncOperation>
+    ): Result<MediaTrashBatchTracking> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Result.failure(
+                UnsupportedOperationException("Android 10 不支持可恢复的相册同步回收")
+            )
+        }
+        val authorizationBatchId = UUID.randomUUID().toString()
+        val initialStatus = SyncTrashStatus.PENDING_AUTHORIZATION
+        val records = mutableListOf<SyncTrashRecordEntity>()
+        return try {
+            photos.forEach { photo ->
+                val operation = operationsByPhoto[photo]
+                    ?: error("系统回收计划不存在：${photo.displayName}")
+                val relativeParent = photo.relativePath?.trim('/')?.takeIf { it.isNotBlank() }
+                val originalPath = listOfNotNull(relativeParent, photo.displayName)
+                    .joinToString("/")
+                    .ifBlank { photo.displayName }
+                records += prepareTrashRecord(
+                    operation = operation,
+                    side = SyncTrashSide.LOCAL_MEDIA,
+                    originalPath = originalPath,
+                    treeUri = null,
+                    trashPath = photo.uri.toString(),
+                    authorizationBatchId = authorizationBatchId,
+                    initialStatus = initialStatus
+                ).getOrThrow()
+            }
+            Result.success(MediaTrashBatchTracking(authorizationBatchId, records))
+        } catch (error: Throwable) {
+            val now = System.currentTimeMillis()
+            records.forEach { record ->
+                runCatching {
+                    trashDao.upsert(
+                        record.copy(
+                            status = SyncTrashStatus.CANCELLED.name,
+                            updatedAt = now,
+                            lastError = "同批次回收登记未完成"
+                        )
+                    )
+                }
+            }
+            Result.failure(error)
+        }
+    }
+
+    private suspend fun markMediaTrashPermanentlyDeleted(records: List<SyncTrashRecordEntity>) {
+        val now = System.currentTimeMillis()
+        records.forEach { record ->
+            runCatching {
+                trashDao.upsert(
+                    record.copy(
+                        status = SyncTrashStatus.PURGED.name,
+                        trashedAt = now,
+                        purgedAt = now,
+                        updatedAt = now,
+                        lastError = null
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun resolvePendingMediaTrash(
+        operationIds: Set<String>,
+        granted: Boolean
+    ): SyncMediaTrashResolution = withContext(Dispatchers.IO) {
+        if (operationIds.isEmpty()) return@withContext SyncMediaTrashResolution()
+        val now = System.currentTimeMillis()
+        val confirmed = mutableSetOf<String>()
+        val failed = mutableMapOf<String, String>()
+        val unresolved = mutableMapOf<String, String>()
+        operationIds.forEach { operationId ->
+            val record = trashDao.getByOperationId(operationId)
+            if (record == null) {
+                failed[operationId] = "系统回收记录不存在，无法核验操作结果"
+                return@forEach
+            }
+            when (record.statusValue()) {
+                SyncTrashStatus.AVAILABLE -> confirmed += operationId
+                SyncTrashStatus.CANCELLED,
+                SyncTrashStatus.FAILED,
+                SyncTrashStatus.MISSING -> failed[operationId] =
+                    record.lastError ?: "系统回收操作未完成：${record.displayName}"
+                SyncTrashStatus.PENDING_AUTHORIZATION -> {
+                    val uri = runCatching { Uri.parse(record.trashPath.orEmpty()) }.getOrNull()
+                    if (uri == null || uri.toString().isBlank()) {
+                        val message = "系统回收 URI 不存在：${record.displayName}"
+                        failed[operationId] = message
+                        trashDao.upsert(
+                            record.copy(
+                                status = SyncTrashStatus.FAILED.name,
+                                updatedAt = now,
+                                lastError = message
+                            )
+                        )
+                        return@forEach
+                    }
+                    mediaRepository.queryTrashState(uri).fold(
+                        onSuccess = { state ->
+                            when (state) {
+                                MediaTrashState.TRASHED -> {
+                                    confirmed += operationId
+                                    trashDao.upsert(
+                                        record.copy(
+                                            status = SyncTrashStatus.AVAILABLE.name,
+                                            trashedAt = record.trashedAt ?: now,
+                                            updatedAt = now,
+                                            lastError = null
+                                        )
+                                    )
+                                }
+                                MediaTrashState.VISIBLE -> {
+                                    val message = if (granted) {
+                                        "系统返回确认，但照片仍未进入回收站：${record.displayName}"
+                                    } else {
+                                        "用户取消了系统回收站操作：${record.displayName}"
+                                    }
+                                    failed[operationId] = message
+                                    trashDao.upsert(
+                                        record.copy(
+                                            status = if (granted) SyncTrashStatus.FAILED.name else SyncTrashStatus.CANCELLED.name,
+                                            updatedAt = now,
+                                            lastError = message
+                                        )
+                                    )
+                                }
+                                MediaTrashState.MISSING -> {
+                                    val message = "照片已不存在，无法确认系统回收状态：${record.displayName}"
+                                    failed[operationId] = message
+                                    trashDao.upsert(
+                                        record.copy(
+                                            status = SyncTrashStatus.MISSING.name,
+                                            updatedAt = now,
+                                            lastError = message
+                                        )
+                                    )
+                                }
+                            }
+                        },
+                        onFailure = { error ->
+                            val message = "无法核验系统回收状态：${error.message ?: record.displayName}"
+                            unresolved[operationId] = message
+                            trashDao.upsert(
+                                record.copy(
+                                    updatedAt = now,
+                                    lastError = message
+                                )
+                            )
+                        }
+                    )
+                }
+                else -> unresolved[operationId] = "回收操作状态尚未稳定：${record.displayName}"
+            }
+        }
+        SyncMediaTrashResolution(
+            confirmedOperationIds = confirmed,
+            failedOperationMessages = failed,
+            unresolvedOperationMessages = unresolved
+        )
+    }
+
+    suspend fun restoreTrashRecord(
+        recordId: String,
+        conflictPolicy: TrashRestoreConflictPolicy
+    ): SyncTrashActionResult = withContext(Dispatchers.IO) {
+        if (!syncInProgress.compareAndSet(false, true)) {
+            return@withContext SyncTrashActionResult(false, "已有同步、恢复或清理任务正在运行")
+        }
+        try {
+            val record = trashDao.getById(recordId)
+                ?: return@withContext SyncTrashActionResult(false, "回收记录不存在")
+            if (record.statusValue() == SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION) {
+                return@withContext resolvePendingMediaRestore(setOf(record.id), granted = true)
+            }
+            pendingInProgressTrashRecord()?.let { pending ->
+                return@withContext SyncTrashActionResult(
+                    false,
+                    "${pending.displayName} 的回收站操作尚未完成"
+                )
+            }
+            if (record.statusValue() != SyncTrashStatus.AVAILABLE) {
+                return@withContext SyncTrashActionResult(false, "该项目当前不可恢复")
+            }
+            if (
+                trashDao.compareAndSetStatus(
+                    id = record.id,
+                    expectedStatus = SyncTrashStatus.AVAILABLE.name,
+                    newStatus = SyncTrashStatus.RESTORING.name,
+                    updatedAt = System.currentTimeMillis()
+                ) != 1
+            ) {
+                return@withContext SyncTrashActionResult(false, "回收项目状态已变化，请刷新后重试")
+            }
+            when (record.sideValue()) {
+                SyncTrashSide.REMOTE -> restoreRemoteTrashRecord(record, conflictPolicy)
+                SyncTrashSide.LOCAL_TREE -> restoreLocalTreeTrashRecord(record, conflictPolicy)
+                SyncTrashSide.LOCAL_MEDIA -> restoreMediaTrashRecord(record)
+                null -> resetTrashRecordAvailable(record, "未知的回收位置：${record.side}")
+            }
+        } finally {
+            syncInProgress.set(false)
+            remoteFileCache.clear()
+        }
+    }
+
+    suspend fun resolvePendingMediaRestore(
+        recordIds: Set<String>,
+        granted: Boolean
+    ): SyncTrashActionResult =
+        withContext(Dispatchers.IO) {
+            if (recordIds.isEmpty()) {
+                return@withContext SyncTrashActionResult(false, "没有等待核验的系统恢复操作")
+            }
+            val now = System.currentTimeMillis()
+            var restoredCount = 0
+            val errors = mutableListOf<String>()
+            recordIds.forEach { id ->
+                val record = trashDao.getById(id) ?: return@forEach
+                if (record.statusValue() != SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION) return@forEach
+                val uri = record.trashPath?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+                if (uri == null) {
+                    val message = "系统回收站 URI 不存在：${record.displayName}"
+                    errors += message
+                    trashDao.upsert(
+                        record.copy(
+                            status = SyncTrashStatus.FAILED.name,
+                            updatedAt = now,
+                            lastError = message
+                        )
+                    )
+                    return@forEach
+                }
+                mediaRepository.queryTrashState(uri).fold(
+                    onSuccess = { state ->
+                        when (state) {
+                            MediaTrashState.VISIBLE -> {
+                                restoredCount++
+                                trashDao.upsert(
+                                    record.copy(
+                                        status = SyncTrashStatus.RESTORED.name,
+                                        restoredPath = record.originalPath,
+                                        restoredAt = now,
+                                        updatedAt = now,
+                                        lastError = null
+                                    )
+                                )
+                            }
+                            MediaTrashState.TRASHED -> {
+                                val message = if (granted) {
+                                    "系统返回确认，但照片仍在回收站：${record.displayName}"
+                                } else {
+                                    "用户取消了系统回收站恢复：${record.displayName}"
+                                }
+                                errors += message
+                                trashDao.upsert(
+                                    record.copy(
+                                        status = SyncTrashStatus.AVAILABLE.name,
+                                        updatedAt = now,
+                                        lastError = message
+                                    )
+                                )
+                            }
+                            MediaTrashState.MISSING -> {
+                                val message = "系统回收项目已不存在：${record.displayName}"
+                                errors += message
+                                trashDao.upsert(
+                                    record.copy(
+                                        status = SyncTrashStatus.MISSING.name,
+                                        updatedAt = now,
+                                        lastError = message
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    onFailure = { error ->
+                        val message = "无法核验系统恢复状态：${error.message ?: record.displayName}"
+                        errors += message
+                        trashDao.upsert(record.copy(updatedAt = now, lastError = message))
+                    }
+                )
+            }
+            SyncTrashActionResult(
+                success = errors.isEmpty() && restoredCount > 0,
+                message = when {
+                    errors.isNotEmpty() -> errors.first()
+                    restoredCount > 0 -> "已核验恢复 $restoredCount 个文件"
+                    else -> "系统恢复状态没有变化"
+                },
+                pendingRecordIds = if (errors.any { it.startsWith("无法核验") }) recordIds else emptySet()
+            )
+        }
+
+    suspend fun purgeTrashRecord(recordId: String): SyncTrashActionResult = withContext(Dispatchers.IO) {
+        if (!syncInProgress.compareAndSet(false, true)) {
+            return@withContext SyncTrashActionResult(false, "已有同步、恢复或清理任务正在运行")
+        }
+        try {
+            pendingInProgressTrashRecord()?.let { pending ->
+                return@withContext SyncTrashActionResult(
+                    false,
+                    "${pending.displayName} 的回收站操作尚未完成"
+                )
+            }
+            val record = trashDao.getById(recordId)
+                ?: return@withContext SyncTrashActionResult(false, "回收记录不存在")
+            purgeTrashRecordUnlocked(record)
+        } finally {
+            syncInProgress.set(false)
+            remoteFileCache.clear()
+        }
+    }
+
+    suspend fun cleanupExpiredTrash(now: Long = System.currentTimeMillis()): SyncTrashCleanupResult =
+        withContext(Dispatchers.IO) {
+            if (!syncInProgress.compareAndSet(false, true)) {
+                return@withContext SyncTrashCleanupResult(
+                    failed = 1,
+                    errors = listOf("已有同步、恢复或清理任务正在运行"),
+                    deferred = true
+                )
+            }
+            try {
+                recoverInterruptedTrashOperationsLocked(now)
+                val retention = SyncSafetyPreferences.get(context).trashRetention
+                trashDao.updateActiveRetention(
+                    retention.days.toLong() * 24L * 60L * 60L * 1_000L
+                )
+                pendingInProgressTrashRecord()?.let { pending ->
+                    return@withContext SyncTrashCleanupResult(
+                        failed = 1,
+                        errors = listOf("${pending.displayName} 的回收站操作尚未完成"),
+                        deferred = true
+                    )
+                }
+                var purged = 0
+                val errors = mutableListOf<String>()
+                var afterExpiresAt = Long.MIN_VALUE
+                var afterId = ""
+                while (true) {
+                    val batch = trashDao.getExpiredAvailableAfter(
+                        now = now,
+                        afterExpiresAt = afterExpiresAt,
+                        afterId = afterId
+                    )
+                    if (batch.isEmpty()) break
+                    batch.forEach { record ->
+                        val result = purgeTrashRecordUnlocked(record)
+                        if (result.success) purged++ else errors += result.message
+                    }
+                    val last = batch.last()
+                    afterExpiresAt = last.expiresAt ?: afterExpiresAt
+                    afterId = last.id
+                }
+                SyncTrashCleanupResult(
+                    purged = purged,
+                    failed = errors.size,
+                    errors = errors
+                )
+            } finally {
+                syncInProgress.set(false)
+                remoteFileCache.clear()
+            }
+        }
+
+    suspend fun recoverInterruptedTrashOperations(
+        now: Long = System.currentTimeMillis(),
+        staleAfterMillis: Long = 10L * 60L * 1_000L
+    ) = withContext(Dispatchers.IO) {
+        if (!syncInProgress.compareAndSet(false, true)) return@withContext
+        try {
+            recoverInterruptedTrashOperationsLocked(now, staleAfterMillis)
+        } finally {
+            syncInProgress.set(false)
+        }
+    }
+
+    private suspend fun recoverInterruptedTrashOperationsLocked(
+        now: Long = System.currentTimeMillis(),
+        staleAfterMillis: Long = 10L * 60L * 1_000L
+    ) {
+        activeTrashRecords.first()
+            .filter { record ->
+                record.updatedAt <= now - staleAfterMillis &&
+                    record.statusValue() in setOf(
+                        SyncTrashStatus.MOVING,
+                        SyncTrashStatus.RESTORING,
+                        SyncTrashStatus.PURGING
+                    )
+            }
+            .forEach { record ->
+                val interruptedStatus = record.statusValue()
+                trashDao.upsert(
+                    record.copy(
+                        status = if (interruptedStatus == SyncTrashStatus.MOVING) {
+                            SyncTrashStatus.FAILED.name
+                        } else {
+                            SyncTrashStatus.AVAILABLE.name
+                        },
+                        updatedAt = now,
+                        lastError = "上次${trashInterruptedActionLabel(interruptedStatus)}被系统中断，请检查后重试"
+                    )
+                )
+            }
+    }
+
+    private fun trashInterruptedActionLabel(status: SyncTrashStatus?): String = when (status) {
+        SyncTrashStatus.MOVING -> "回收"
+        SyncTrashStatus.RESTORING -> "恢复"
+        SyncTrashStatus.PURGING -> "清理"
+        else -> "操作"
+    }
+
+    private suspend fun pendingInProgressTrashRecord(): SyncTrashRecordEntity? =
+        activeTrashRecords.first().firstOrNull { record ->
+            record.statusValue() in setOf(
+                SyncTrashStatus.MOVING,
+                SyncTrashStatus.PENDING_AUTHORIZATION,
+                SyncTrashStatus.RESTORING,
+                SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION,
+                SyncTrashStatus.PURGING
+            )
+        }
+
+    private suspend fun restoreRemoteTrashRecord(
+        record: SyncTrashRecordEntity,
+        conflictPolicy: TrashRestoreConflictPolicy
+    ): SyncTrashActionResult {
+        val trashPath = record.trashPath
+            ?: return resetTrashRecordAvailable(record, "远程回收路径不存在")
+        val accountRow = accountDao.getAccount(record.accountId)
+            ?: return resetTrashRecordAvailable(record, "同步账号已删除，无法连接 NAS 恢复")
+        val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
+        val restore = remoteClientFactory.create(account).restoreFromTrash(
+            trashPath = trashPath,
+            destinationPath = record.originalPath,
+            conflictPolicy = conflictPolicy
+        )
+        val restored = restore.getOrNull()
+            ?: return resetTrashRecordAvailable(
+                record,
+                restore.exceptionOrNull()?.message ?: "NAS 恢复失败"
+            )
+        if (restored.status == TrashRestoreStatus.SKIPPED) {
+            return resetTrashRecordAvailable(record, "目标位置已有同名文件，本次恢复已跳过", success = true)
+        }
+        restored.replacedTrashPath?.let { replacedPath ->
+            registerReplacementTrash(record, replacedPath)
+        }
+        markTrashRecordRestored(record, restored.restoredPath ?: record.originalPath)
+        return SyncTrashActionResult(true, "已恢复 ${record.displayName}")
+    }
+
+    private suspend fun restoreLocalTreeTrashRecord(
+        record: SyncTrashRecordEntity,
+        conflictPolicy: TrashRestoreConflictPolicy
+    ): SyncTrashActionResult {
+        val treeUri = record.treeUri
+            ?: return resetTrashRecordAvailable(record, "本地目录授权信息不存在")
+        if (!hasPersistedLocalTreePermission(treeUri)) {
+            return resetTrashRecordAvailable(record, "本地目录授权已失效")
+        }
+        val trashPath = record.trashPath
+            ?: return resetTrashRecordAvailable(record, "本地回收路径不存在")
+        val restore = LocalTreeFileClient(context, treeUri).restoreFromTrash(
+            trashPath = trashPath,
+            destinationPath = record.originalPath,
+            conflictPolicy = conflictPolicy
+        )
+        val restored = restore.getOrNull()
+            ?: return resetTrashRecordAvailable(
+                record,
+                restore.exceptionOrNull()?.message ?: "本地目录恢复失败"
+            )
+        if (restored.status == TrashRestoreStatus.SKIPPED) {
+            return resetTrashRecordAvailable(record, "目标位置已有同名文件，本次恢复已跳过", success = true)
+        }
+        restored.replacedTrashPath?.let { replacedPath ->
+            registerReplacementTrash(record, replacedPath)
+        }
+        markTrashRecordRestored(record, restored.restoredPath ?: record.originalPath)
+        return SyncTrashActionResult(true, "已恢复 ${record.displayName}")
+    }
+
+    private suspend fun restoreMediaTrashRecord(record: SyncTrashRecordEntity): SyncTrashActionResult {
+        val uri = record.trashPath?.let(Uri::parse)
+            ?: return resetTrashRecordAvailable(record, "系统回收站 URI 不存在")
+        return when (val request = mediaRepository.createBatchRestoreRequest(listOf(uri))) {
+            MediaOperationResult.Success -> {
+                markTrashRecordRestored(record, record.originalPath)
+                SyncTrashActionResult(true, "已恢复 ${record.displayName}")
+            }
+            is MediaOperationResult.PermissionRequired -> SyncTrashActionResult(
+                success = trashDao.compareAndSetStatus(
+                    id = record.id,
+                    expectedStatus = SyncTrashStatus.RESTORING.name,
+                    newStatus = SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION.name,
+                    updatedAt = System.currentTimeMillis()
+                ) == 1,
+                message = "请在系统回收站中确认恢复",
+                pendingIntent = request.pendingIntent,
+                pendingRecordIds = setOf(record.id)
+            ).takeIf { it.success }
+                ?: resetTrashRecordAvailable(record, "恢复授权状态已变化，请刷新后重试")
+            is MediaOperationResult.Failed -> resetTrashRecordAvailable(record, request.message)
+        }
+    }
+
+    private suspend fun purgeTrashRecordUnlocked(record: SyncTrashRecordEntity): SyncTrashActionResult {
+        if (record.statusValue() != SyncTrashStatus.AVAILABLE) {
+            return SyncTrashActionResult(false, "该项目当前不可永久清理")
+        }
+        if (record.sideValue() == SyncTrashSide.LOCAL_MEDIA) {
+            return SyncTrashActionResult(false, "手机相册回收期限由 Android 系统管理")
+        }
+        if (
+            trashDao.compareAndSetStatus(
+                id = record.id,
+                expectedStatus = SyncTrashStatus.AVAILABLE.name,
+                newStatus = SyncTrashStatus.PURGING.name,
+                updatedAt = System.currentTimeMillis()
+            ) != 1
+        ) {
+            return SyncTrashActionResult(false, "回收项目状态已变化，请刷新后重试")
+        }
+        val trashPath = record.trashPath
+            ?: return resetTrashRecordAvailable(record, "回收路径不存在")
+        val purge = when (record.sideValue()) {
+            SyncTrashSide.REMOTE -> {
+                val accountRow = accountDao.getAccount(record.accountId)
+                    ?: return resetTrashRecordAvailable(record, "同步账号已删除，无法连接 NAS 清理")
+                val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
+                remoteClientFactory.create(account).purgeTrash(
+                    trashPath,
+                    SyncTrashFileExpectation(size = record.size)
+                )
+            }
+            SyncTrashSide.LOCAL_TREE -> {
+                val treeUri = record.treeUri
+                    ?: return resetTrashRecordAvailable(record, "本地目录授权信息不存在")
+                if (!hasPersistedLocalTreePermission(treeUri)) {
+                    return resetTrashRecordAvailable(record, "本地目录授权已失效")
+                }
+                LocalTreeFileClient(context, treeUri).purgeTrash(
+                    trashPath,
+                    SyncTrashFileExpectation(size = record.size)
+                )
+            }
+            SyncTrashSide.LOCAL_MEDIA,
+            null -> return resetTrashRecordAvailable(record, "未知或不支持的回收位置")
+        }
+        val error = purge.exceptionOrNull()
+        if (error != null) {
+            return resetTrashRecordAvailable(record, error.message ?: "永久清理失败")
+        }
+        val now = System.currentTimeMillis()
+        trashDao.upsert(
+            record.copy(
+                status = SyncTrashStatus.PURGED.name,
+                purgedAt = now,
+                updatedAt = now,
+                lastError = null
+            )
+        )
+        return SyncTrashActionResult(true, "已永久清理 ${record.displayName}")
+    }
+
+    private suspend fun markTrashRecordRestored(record: SyncTrashRecordEntity, restoredPath: String) {
+        val now = System.currentTimeMillis()
+        trashDao.upsert(
+            record.copy(
+                status = SyncTrashStatus.RESTORED.name,
+                restoredPath = restoredPath,
+                restoredAt = now,
+                updatedAt = now,
+                lastError = null
+            )
+        )
+    }
+
+    private suspend fun registerReplacementTrash(
+        sourceRecord: SyncTrashRecordEntity,
+        replacementTrashPath: String
+    ) {
+        val now = System.currentTimeMillis()
+        val settings = SyncSafetyPreferences.get(context)
+        val id = UUID.randomUUID().toString()
+        trashDao.upsert(
+            sourceRecord.copy(
+                id = id,
+                operationId = "restore-replacement:$id",
+                authorizationBatchId = null,
+                logId = null,
+                originalPath = sourceRecord.originalPath,
+                trashPath = replacementTrashPath,
+                restoredPath = null,
+                size = 0L,
+                status = SyncTrashStatus.AVAILABLE.name,
+                createdAt = now,
+                trashedAt = now,
+                expiresAt = retentionExpiry(now, settings),
+                restoredAt = null,
+                purgedAt = null,
+                updatedAt = now,
+                lastError = null
+            )
+        )
+    }
+
+    private suspend fun resetTrashRecordAvailable(
+        record: SyncTrashRecordEntity,
+        message: String,
+        success: Boolean = false
+    ): SyncTrashActionResult {
+        trashDao.upsert(
+            record.copy(
+                status = SyncTrashStatus.AVAILABLE.name,
+                updatedAt = System.currentTimeMillis(),
+                lastError = message
+            )
+        )
+        return SyncTrashActionResult(success, message)
+    }
+
+    private suspend fun uploadPhotoToRemote(
+        rule: SyncRule,
+        client: RemoteFileClient,
+        photo: PhotoItem,
+        remotePath: String,
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): Boolean {
+        if (isCancellationRequested(errors)) return false
+        updateRuleProgress(SyncProgressPhase.UPLOADING, rule, _syncProgress.value?.completedOps ?: 0, photo.displayName)
+        val input = context.contentResolver.openInputStream(photo.uri)
+        if (input == null) {
+            val message = "无法读取：${photo.displayName}"
+            errors += message
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, photo.displayName, remotePath, SyncOperationStatus.FAILED, message)
+            return false
+        }
+        val upload = input.use { client.upload(remotePath, it, photo.size) }
+        return if (upload.isSuccess && verifyRemoteFile(client, remotePath, photo.size)) {
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, photo.displayName, remotePath, SyncOperationStatus.SUCCESS)
+            true
+        } else {
+            val message = upload.exceptionOrNull()?.message ?: "上传校验失败：${photo.displayName}"
+            errors += message
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, photo.displayName, remotePath, SyncOperationStatus.FAILED, message)
+            false
+        }
+    }
+
+    private suspend fun downloadRemoteToAlbum(
+        rule: SyncRule,
+        client: RemoteFileClient,
+        remote: RemoteFileEntry,
+        displayName: String,
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): PhotoItem? {
+        if (isCancellationRequested(errors)) return null
+        updateRuleProgress(SyncProgressPhase.DOWNLOADING, rule, _syncProgress.value?.completedOps ?: 0, displayName)
+        val input = client.download(remote.path).getOrNull()
+        if (input == null) {
+            val message = "下载失败：${remote.path}"
+            errors += message
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, displayName, SyncOperationStatus.FAILED, message)
+            return null
+        }
+        val inserted = input.use { mediaRepository.insertImage(rule.localRelativePath ?: "Pictures/${rule.targetName}/", displayName, it) }
+        val insertedPhoto = inserted.getOrNull()
+        return if (SyncLocalTransferVerifier.albumPhotoMatches(insertedPhoto, displayName, remote.size)) {
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, displayName, SyncOperationStatus.SUCCESS)
+            insertedPhoto
+        } else {
+            val message = inserted.exceptionOrNull()?.message ?: "写入手机相册校验失败：$displayName"
+            errors += message
+            recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, displayName, SyncOperationStatus.FAILED, message)
+            null
+        }
+    }
+
+    private suspend fun logSyncResult(
+        rules: List<SyncRule>,
+        status: SyncRunStatus,
+        summary: SyncPlanSummary,
+        message: String?,
+        errors: List<String>,
+        operationResults: List<SyncOperationResult> = emptyList()
+    ) {
+        val logId = UUID.randomUUID().toString()
+        logDao.insert(
+            SyncLogEntity(
+                id = logId,
+                accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.firstOrNull()?.accountId else null,
+                targetId = if (rules.map { it.targetId }.distinct().size == 1) rules.firstOrNull()?.targetId else null,
+                status = status.name,
+                uploads = summary.uploads,
+                downloads = summary.downloads,
+                localTrash = summary.localTrash,
+                remoteTrash = summary.remoteTrash,
+                deletes = summary.deletes,
+                conflicts = summary.conflicts,
+                skipped = summary.skipped,
+                pendingAuthorization = summary.pendingAuthorization,
+                message = summary.toDetailedLogMessage(
+                    primaryMessage = message,
+                    errors = errors,
+                    operationResults = operationResults
+                ),
+                createdAt = System.currentTimeMillis()
+            )
+        )
+        val details = operationResults.toLogDetailEntities(logId)
+        if (details.isNotEmpty()) {
+            logDao.insertDetails(details)
+        }
+        val trashOperationIds = operationResults
+            .asSequence()
+            .filter {
+                it.operation.type == SyncOperationType.TRASH_LOCAL ||
+                    it.operation.type == SyncOperationType.TRASH_REMOTE
+            }
+            .map { it.operation.id }
+            .distinct()
+            .toList()
+        if (trashOperationIds.isNotEmpty()) {
+            trashDao.attachLog(logId, trashOperationIds, System.currentTimeMillis())
+        }
+    }
+
+    private suspend fun tryLogSyncResult(
+        rules: List<SyncRule>,
+        status: SyncRunStatus,
+        summary: SyncPlanSummary,
+        message: String?,
+        errors: List<String>,
+        operationResults: List<SyncOperationResult> = emptyList()
+    ): String? = try {
+        logSyncResult(rules, status, summary, message, errors, operationResults)
+        null
+    } catch (error: Throwable) {
+        if (error is CancellationException) throw error
+        unexpectedErrorMessage("写入同步日志失败", error)
+    }
+
+    private suspend fun syncRules(
+        inputRules: List<SyncRule>,
+        conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap(),
+        deletionApproval: SyncDeletionApproval? = null,
+        expectedPlanFingerprint: String? = null
+    ): SyncRunResult {
+        if (!syncInProgress.compareAndSet(false, true)) {
+            val message = "已有同步任务正在运行"
+            return SyncRunResult(
+                accountId = inputRules.map { it.accountId }.distinct().singleOrNull(),
+                targetId = inputRules.map { it.targetId }.distinct().singleOrNull(),
+                status = SyncRunStatus.FAILED,
+                message = message,
+                errors = listOf(message)
+            )
+        }
+        return try {
+            withContext(Dispatchers.IO) {
+        cancelRequested.set(false)
+        remoteFileCache.clear()
+        recoverInterruptedTrashOperationsLocked()
+        val pendingTrashAction = pendingInProgressTrashRecord()
+        if (pendingTrashAction != null) {
+            val message = "${pendingTrashAction.displayName} 的回收站操作尚未完成，请完成或等待系统确认后再同步"
+            return@withContext SyncRunResult(
+                accountId = inputRules.map { it.accountId }.distinct().singleOrNull(),
+                targetId = inputRules.map { it.targetId }.distinct().singleOrNull(),
+                status = SyncRunStatus.FAILED,
+                message = message,
+                errors = listOf(message)
+            )
+        }
+        val rules = resolveRulesForExecution(inputRules)
+        updateProgress(
+            phase = SyncProgressPhase.PLANNING,
+            rules = rules,
+            completedOps = 0,
+            totalOps = 0,
+            completedBytes = 0L,
+            totalBytes = 0L,
+            currentFileName = "正在生成同步计划"
+        )
+        val plan = try {
+                buildExecutionPlan(rules, conflictPolicies)
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            val message = unexpectedErrorMessage("生成同步计划失败", error)
+            val errors = listOf(message)
+            val logError = tryLogSyncResult(rules, SyncRunStatus.FAILED, SyncPlanSummary(), message, errors)
+            val resultErrors = if (logError == null) errors else errors + logError
+            updateProgress(
+                phase = SyncProgressPhase.FAILED,
+                rules = rules,
+                completedOps = 0,
+                totalOps = 0,
+                completedBytes = 0L,
+                totalBytes = 0L,
+                currentFileName = resultErrors.first(),
+                canCancel = false
+            )
+            return@withContext SyncRunResult(
+                accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.first().accountId else null,
+                targetId = if (rules.map { it.targetId }.distinct().size == 1) rules.first().targetId else null,
+                status = SyncRunStatus.FAILED,
+                summary = SyncPlanSummary(),
+                message = resultErrors.first(),
+                errors = resultErrors
+            )
+        }
+        if (
+            expectedPlanFingerprint != null &&
+            expectedPlanFingerprint != SyncPlanFingerprint.from(plan)
+        ) {
+            val message = "同步预览已过期，文件或设置发生变化，请重新检查后再执行"
+            updateProgress(
+                phase = SyncProgressPhase.FAILED,
+                rules = rules,
+                completedOps = 0,
+                totalOps = plan.operations.size,
+                completedBytes = 0L,
+                totalBytes = plan.operations.sumOf { it.size },
+                currentFileName = message,
+                canCancel = false
+            )
+            return@withContext SyncRunResult(
+                accountId = rules.map { it.accountId }.distinct().singleOrNull(),
+                targetId = rules.map { it.targetId }.distinct().singleOrNull(),
+                status = SyncRunStatus.FAILED,
+                summary = plan.summary,
+                message = message,
+                errors = listOf(message)
+            )
+        }
+        val planErrors = plan.errors.map { it.format() }
+        if (planErrors.isNotEmpty()) {
+            val skippedResults = SyncRunCompletion.skippedAfterPlanErrors(plan)
+            val auditBeforeLog = SyncRunAuditor.audit(
+                operationResults = skippedResults,
+                directErrors = planErrors,
+                fallbackSummary = plan.summary,
+                cancelled = false
+            )
+            val logError = tryLogSyncResult(
+                rules,
+                auditBeforeLog.status,
+                auditBeforeLog.summary,
+                auditBeforeLog.message,
+                auditBeforeLog.errors,
+                skippedResults
+            )
+            val audit = SyncRunFinalizer.finalize(
+                operationResults = skippedResults,
+                directErrors = planErrors,
+                fallbackSummary = plan.summary,
+                cancelled = false,
+                logError = logError
+            )
+            updateProgress(
+                phase = SyncProgressPhase.FAILED,
+                rules = rules,
+                completedOps = SyncProgressCalculator.completedOps(skippedResults),
+                totalOps = plan.operations.size,
+                completedBytes = 0L,
+                totalBytes = plan.operations.sumOf { it.size },
+                currentFileName = audit.message,
+                canCancel = false
+            )
+            return@withContext SyncRunResult(
+                accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.first().accountId else null,
+                targetId = if (rules.map { it.targetId }.distinct().size == 1) rules.first().targetId else null,
+                status = audit.status,
+                summary = audit.summary,
+                message = audit.message,
+                errors = audit.errors,
+                operationResults = skippedResults
+            )
+        }
+        val deletionGuard = SyncDeletionGuard.evaluate(plan, SyncSafetyPreferences.get(context))
+        if (!deletionGuard.isApprovedBy(deletionApproval)) {
+            val message = deletionGuard.warningText()
+                ?: "批量删除保护已暂停本次同步，请打开应用检查并确认"
+            val errors = listOf(message)
+            val blockedResults = SyncDeletionGuard.blockedOperationResults(plan, message)
+            val logError = tryLogSyncResult(
+                rules = rules,
+                status = SyncRunStatus.AWAITING_DELETION_APPROVAL,
+                summary = plan.summary,
+                message = message,
+                errors = errors,
+                operationResults = blockedResults
+            )
+            val resultErrors = if (logError == null) errors else errors + logError
+            updateProgress(
+                phase = SyncProgressPhase.FAILED,
+                rules = rules,
+                completedOps = 0,
+                totalOps = plan.operations.size,
+                completedBytes = 0L,
+                totalBytes = plan.operations.sumOf { it.size },
+                currentFileName = message,
+                canCancel = false
+            )
+            return@withContext SyncRunResult(
+                accountId = rules.map { it.accountId }.distinct().singleOrNull(),
+                targetId = rules.map { it.targetId }.distinct().singleOrNull(),
+                status = SyncRunStatus.AWAITING_DELETION_APPROVAL,
+                summary = plan.summary,
+                message = message,
+                errors = resultErrors,
+                operationResults = blockedResults,
+                deletionGuard = deletionGuard
+            )
+        }
+        updateProgress(
+            phase = SyncProgressPhase.PLANNING,
+            rules = rules,
+            completedOps = 0,
+            totalOps = plan.operations.size,
+            completedBytes = 0L,
+            totalBytes = plan.operations.sumOf { it.size },
+            currentFileName = "准备同步计划"
+        )
         var uploads = 0
         var downloads = 0
         var localTrash = 0
         var remoteTrash = 0
         var conflicts = 0
-        var pendingTrashIntent: android.app.PendingIntent? = null
-        var pendingTrashCount = 0
+        val pendingTrashRequests = mutableListOf<SyncPendingTrashRequest>()
         val errors = mutableListOf<String>()
+        val operationResults = mutableListOf<SyncOperationResult>()
         val phoneMoveExpectedByTarget = rules
             .filter { it.mode == SyncMode.PHONE_TO_REMOTE_MOVE }
             .groupingBy { it.targetId }
             .eachCount()
         val phoneMoveResults = mutableListOf<PhoneMoveUploadResult>()
-        rules.forEach { rule ->
-            val accountRow = accountDao.getAccount(rule.accountId)
-            if (accountRow == null) {
-                errors += "账号不存在：${rule.accountId}"
-                return@forEach
-            }
-            val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
-            val client = remoteClientFactory.create(account)
-            val ensure = client.ensureDirectory(rule.remotePath)
-            if (ensure.isFailure) {
-                errors += ensure.exceptionOrNull()?.message ?: "远程目录不可用：${rule.remotePath}"
-                return@forEach
-            }
-            when (rule.mode) {
-                SyncMode.PHONE_TO_REMOTE_MOVE -> {
-                    val result = syncPhoneToRemoteMove(rule, client, errors)
-                    uploads += result.summary.uploads
-                    phoneMoveResults += result
+        val pendingPhoneMoveCommitRules = mutableListOf<SyncRule>()
+        try {
+            rules.forEach { rule ->
+                if (isCancellationRequested(errors)) return@forEach
+                val errorsBeforeRule = errors.size
+                val accountRow = accountDao.getAccount(rule.accountId)
+                if (accountRow == null) {
+                    errors += formatRuleError(rule, "账号不存在：${rule.accountId}")
+                    return@forEach
                 }
-                SyncMode.REMOTE_TO_PHONE_MOVE -> {
-                    val result = syncRemoteToPhoneMove(rule, client, errors)
-                    downloads += result.downloads
-                    remoteTrash += result.remoteTrash
+                val account = accountRow.toModel(passwordCipher.decrypt(accountRow.encryptedPassword))
+                rememberAccountName(account)
+                val client = remoteClientFactory.create(account)
+                val ensure = client.ensureDirectory(rule.remotePath)
+                if (ensure.isFailure) {
+                    errors += formatRuleError(rule, ensure.exceptionOrNull()?.message ?: "远程目录不可用：${rule.remotePath}")
+                    return@forEach
                 }
-                SyncMode.TWO_WAY -> {
-                    val result = syncTwoWay(rule, client, errors)
-                    uploads += result.summary.uploads
-                    downloads += result.summary.downloads
-                    localTrash += result.summary.localTrash
-                    remoteTrash += result.summary.remoteTrash
-                    conflicts += result.summary.conflicts
-                    if (result.pendingTrashIntent != null) {
-                        pendingTrashIntent = result.pendingTrashIntent
-                        pendingTrashCount += result.pendingTrashCount
+                when (rule.mode) {
+                    SyncMode.PHONE_TO_REMOTE_BACKUP,
+                    SyncMode.REMOTE_TO_PHONE_BACKUP -> {
+                        val result = syncBackup(rule, client, errors, plan, operationResults)
+                        uploads += result.uploads
+                        downloads += result.downloads
+                    }
+                    SyncMode.PHONE_TO_REMOTE_MOVE -> {
+                        val result = syncPhoneToRemoteMove(rule, client, errors, plan, operationResults)
+                        uploads += result.summary.uploads
+                        phoneMoveResults += result
+                    }
+                    SyncMode.REMOTE_TO_PHONE_MOVE -> {
+                        val result = syncRemoteToPhoneMove(rule, client, errors, plan, operationResults)
+                        downloads += result.downloads
+                        remoteTrash += result.remoteTrash
+                    }
+                    SyncMode.TWO_WAY -> {
+                        val result = syncTwoWay(rule, client, errors, plan, operationResults, conflictPolicies)
+                        uploads += result.summary.uploads
+                        downloads += result.summary.downloads
+                        localTrash += result.summary.localTrash
+                        remoteTrash += result.summary.remoteTrash
+                        conflicts += result.summary.conflicts
+                        pendingTrashRequests += result.pendingTrashRequests
+                    }
+                }
+                val now = System.currentTimeMillis()
+                if (errors.size == errorsBeforeRule) {
+                    when (rule.mode) {
+                        SyncMode.PHONE_TO_REMOTE_BACKUP,
+                        SyncMode.REMOTE_TO_PHONE_BACKUP -> {
+                            if (
+                                SyncRuleCommitPolicy.canCommitSingleDirectionRule(rule, plan, operationResults, cancelled = cancelRequested.get()) &&
+                                commitBackupSnapshot(rule, plan, operationResults, errors)
+                            ) {
+                                ruleDao.markSynced(rule.id, now)
+                            }
+                        }
+                        SyncMode.PHONE_TO_REMOTE_MOVE -> pendingPhoneMoveCommitRules += rule
+                        SyncMode.REMOTE_TO_PHONE_MOVE -> {
+                            if (
+                                SyncRuleCommitPolicy.canCommitSingleDirectionRule(rule, plan, operationResults, cancelled = cancelRequested.get()) &&
+                                commitCurrentSnapshot(rule, plan, operationResults, errors)
+                            ) {
+                                ruleDao.markSynced(rule.id, now)
+                            }
+                        }
+                        SyncMode.TWO_WAY -> {
+                            if (SyncRuleCommitPolicy.canCommitTwoWayRule(rule, plan, operationResults, cancelled = cancelRequested.get())) {
+                                ruleDao.markSynced(rule.id, now)
+                            }
+                        }
                     }
                 }
             }
+            if (!isCancellationRequested(errors)) {
+                val trashResult = applyPhoneMoveLocalTrash(phoneMoveResults, phoneMoveExpectedByTarget, errors, plan, operationResults)
+                localTrash += trashResult.summary.localTrash
+                pendingTrashRequests += trashResult.pendingTrashRequests
+            }
             val now = System.currentTimeMillis()
-            ruleDao.markSynced(rule.id, now)
+            pendingPhoneMoveCommitRules.forEach { rule ->
+                if (isCancellationRequested(errors)) return@forEach
+                if (
+                    SyncRuleCommitPolicy.canCommitSingleDirectionRule(rule, plan, operationResults, cancelled = cancelRequested.get()) &&
+                    commitCurrentSnapshot(rule, plan, operationResults, errors)
+                ) {
+                    ruleDao.markSynced(rule.id, now)
+                }
+            }
+            SyncRunCompletion.skippedAfterRegularExit(
+                plan = plan,
+                operationResults = operationResults,
+                directErrors = errors,
+                cancelled = cancelRequested.get()
+            ).forEach { result ->
+                appendOperationResult(plan, operationResults, result)
+            }
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            val message = unexpectedErrorMessage("同步执行失败", error)
+            if (message !in errors) errors += message
+            SyncRunCompletion.skippedAfterExecutionFailure(plan, operationResults).forEach { result ->
+                appendOperationResult(plan, operationResults, result)
+            }
         }
-        val trashResult = applyPhoneMoveLocalTrash(phoneMoveResults, phoneMoveExpectedByTarget, errors)
-        localTrash += trashResult.summary.localTrash
-        if (trashResult.pendingTrashIntent != null) {
-            pendingTrashIntent = trashResult.pendingTrashIntent
-            pendingTrashCount = trashResult.pendingTrashCount
-        }
-        val status = if (errors.isEmpty()) SyncRunStatus.COMPLETED else SyncRunStatus.FAILED
-        val summary = SyncPlanSummary(uploads = uploads, downloads = downloads, localTrash = localTrash, remoteTrash = remoteTrash, conflicts = conflicts)
-        logDao.insert(
-            SyncLogEntity(
-                id = UUID.randomUUID().toString(),
-                accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.first().accountId else null,
-                targetId = if (rules.map { it.targetId }.distinct().size == 1) rules.first().targetId else null,
-                status = status.name,
-                uploads = uploads,
-                downloads = downloads,
-                localTrash = localTrash,
-                remoteTrash = remoteTrash,
-                deletes = 0,
-                conflicts = conflicts,
-                skipped = 0,
-                message = errors.firstOrNull() ?: "同步完成",
-                createdAt = System.currentTimeMillis()
-            )
+        val fallbackSummary = SyncPlanSummary(
+            uploads = uploads,
+            downloads = downloads,
+            localTrash = localTrash,
+            remoteTrash = remoteTrash,
+            conflicts = conflicts
         )
+        val auditBeforeLog = SyncRunAuditor.audit(
+            operationResults = operationResults,
+            directErrors = errors,
+            fallbackSummary = fallbackSummary,
+            cancelled = cancelRequested.get()
+        )
+        val logError = tryLogSyncResult(
+            rules,
+            auditBeforeLog.status,
+            auditBeforeLog.summary,
+            auditBeforeLog.message,
+            auditBeforeLog.errors,
+            operationResults
+        )
+        val audit = SyncRunFinalizer.finalize(
+            operationResults = operationResults,
+            directErrors = errors,
+            fallbackSummary = fallbackSummary,
+            cancelled = cancelRequested.get(),
+            logError = logError
+        )
+        updateProgress(
+            phase = if (audit.status == SyncRunStatus.COMPLETED) SyncProgressPhase.COMPLETED else if (cancelRequested.get()) SyncProgressPhase.CANCELLED else SyncProgressPhase.FAILED,
+            rules = rules,
+            completedOps = SyncProgressCalculator.completedOps(operationResults),
+            totalOps = plan.operations.size,
+            completedBytes = SyncProgressCalculator.completedBytes(operationResults),
+            totalBytes = plan.operations.sumOf { it.size },
+            currentFileName = audit.message,
+            canCancel = false
+        )
+        val retryPlan = if (audit.status == SyncRunStatus.FAILED) {
+            SyncRetryPlanner.fromPreviousRun(plan, operationResults)
+                .takeIf { it.hasFeedback() }
+        } else {
+            null
+        }
         SyncRunResult(
             accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.first().accountId else null,
             targetId = if (rules.map { it.targetId }.distinct().size == 1) rules.first().targetId else null,
-            status = status,
-            summary = summary,
-            message = errors.firstOrNull() ?: "同步完成",
-            errors = errors,
-            pendingTrashIntent = pendingTrashIntent,
-            pendingTrashCount = pendingTrashCount
+            status = audit.status,
+            summary = audit.summary,
+            message = audit.message,
+            errors = audit.errors,
+            pendingTrashIntent = pendingTrashRequests.firstOrNull()?.pendingIntent,
+            pendingTrashCount = pendingTrashRequests.sumOf { it.count },
+            pendingTrashRequests = pendingTrashRequests.toList(),
+            operationResults = operationResults.toList(),
+            retryPlan = retryPlan
         )
+            }
+        } finally {
+            syncInProgress.set(false)
+        }
     }
 
 
-    private suspend fun syncPhoneToRemoteMove(
+    private suspend fun syncBackup(
         rule: SyncRule,
         client: RemoteFileClient,
-        errors: MutableList<String>
-    ): PhoneMoveUploadResult {
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): SyncPlanSummary {
+        val copyOperations = plan.operations.filter { operation ->
+            operation.ruleId == rule.id &&
+                operation.type in setOf(
+                    SyncOperationType.UPLOAD_LOCAL_TO_REMOTE,
+                    SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL
+                )
+        }
+        if (copyOperations.any { it.riskType == SyncRiskType.SOURCE_TRASH }) {
+            errors += formatRuleError(rule, "备份计划包含回收操作，已阻止执行")
+            return SyncPlanSummary()
+        }
         var uploads = 0
-        val uploadedPhotos = mutableListOf<PhotoItem>()
-        val uploadedLocalPaths = mutableSetOf<String>()
+        var downloads = 0
+        val remoteFiles = remoteFilesForRule(rule, client).getOrElse { error ->
+            errors += formatRuleError(rule, error.message ?: "远程目录扫描失败：${rule.remotePath}")
+            return SyncPlanSummary()
+        }
+        val remoteByPath = remoteFiles.associateBy { normalizeRemotePath(it.path) }
+
         when (rule.targetType) {
             SyncTargetType.ALBUM -> {
-                val photos = rule.albumId?.let { mediaRepository.loadPhotos(it, limit = Int.MAX_VALUE).getOrDefault(emptyList()) }.orEmpty()
-                photos.forEach { photo ->
-                    val input = context.contentResolver.openInputStream(photo.uri)
-                    if (input == null) {
-                        errors += "无法读取：${photo.displayName}"
-                        return@forEach
-                    }
-                    val upload = input.use { client.upload(childRemotePath(rule.remotePath, photo.displayName), it, photo.size) }
-                    if (upload.isSuccess) {
-                        uploads++
-                        uploadedPhotos += photo
-                    } else {
-                        errors += upload.exceptionOrNull()?.message ?: "上传失败：${photo.displayName}"
+                val albumId = rule.albumId
+                if (albumId.isNullOrBlank()) {
+                    errors += formatRuleError(rule, "相册标识不存在")
+                    return SyncPlanSummary()
+                }
+                val photosByName = mediaRepository.scanAlbumForSync(albumId).getOrElse { error ->
+                    errors += formatRuleError(rule, error.message ?: "本地相册扫描失败")
+                    return SyncPlanSummary()
+                }.associateBy { it.displayName }
+                copyOperations.forEach { operation ->
+                    if (isCancellationRequested(errors)) return@forEach
+                    when (operation.type) {
+                        SyncOperationType.UPLOAD_LOCAL_TO_REMOTE -> {
+                            val photo = operation.sourcePath?.let(photosByName::get)
+                            val destination = operation.destinationPath
+                            if (photo == null || destination.isNullOrBlank()) {
+                                val message = formatRuleError(rule, "备份源照片或目标路径不存在：${operation.displayName}")
+                                errors += message
+                                appendOperationResult(plan, operationResults, SyncOperationResult(operation, SyncOperationStatus.FAILED, message))
+                            } else if (uploadPhotoToRemote(rule, client, photo, destination, errors, plan, operationResults)) {
+                                uploads++
+                            }
+                        }
+                        SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL -> {
+                            val remote = operation.sourcePath?.let { remoteByPath[normalizeRemotePath(it)] }
+                            val destination = operation.destinationPath
+                            if (remote == null || destination.isNullOrBlank()) {
+                                val message = formatRuleError(rule, "备份源文件或本地目标不存在：${operation.displayName}")
+                                errors += message
+                                appendOperationResult(plan, operationResults, SyncOperationResult(operation, SyncOperationStatus.FAILED, message))
+                            } else if (
+                                downloadRemoteToAlbum(
+                                    rule,
+                                    client,
+                                    remote,
+                                    destination.substringAfterLast('/'),
+                                    errors,
+                                    plan,
+                                    operationResults
+                                ) != null
+                            ) {
+                                downloads++
+                            }
+                        }
+                        else -> Unit
                     }
                 }
             }
             SyncTargetType.LOCAL_DIRECTORY -> {
                 val treeUri = rule.localTreeUri
                 if (treeUri.isNullOrBlank()) {
-                    errors += "本地目录授权不存在：${rule.targetName}"
+                    errors += formatRuleError(rule, "本地目录授权不存在")
+                    return SyncPlanSummary()
+                }
+                val localClient = LocalTreeFileClient(context, treeUri)
+                val localByPath = localClient.scanFiles().getOrElse { error ->
+                    errors += formatRuleError(rule, error.message ?: "本地目录扫描失败")
+                    return SyncPlanSummary()
+                }.associateBy { it.relativePath }
+                copyOperations.forEach { operation ->
+                    if (isCancellationRequested(errors)) return@forEach
+                    when (operation.type) {
+                        SyncOperationType.UPLOAD_LOCAL_TO_REMOTE -> {
+                            val entry = operation.sourcePath?.let(localByPath::get)
+                            val destination = operation.destinationPath
+                            if (entry == null || destination.isNullOrBlank()) {
+                                val message = formatRuleError(rule, "备份源文件或目标路径不存在：${operation.displayName}")
+                                errors += message
+                                appendOperationResult(plan, operationResults, SyncOperationResult(operation, SyncOperationStatus.FAILED, message))
+                            } else if (uploadLocalDirectoryEntry(rule, client, localClient, entry, destination, errors, plan, operationResults)) {
+                                uploads++
+                            }
+                        }
+                        SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL -> {
+                            val remote = operation.sourcePath?.let { remoteByPath[normalizeRemotePath(it)] }
+                            val destination = operation.destinationPath
+                            if (remote == null || destination.isNullOrBlank()) {
+                                val message = formatRuleError(rule, "备份源文件或本地目标不存在：${operation.displayName}")
+                                errors += message
+                                appendOperationResult(plan, operationResults, SyncOperationResult(operation, SyncOperationStatus.FAILED, message))
+                            } else if (
+                                downloadRemoteToLocalDirectory(
+                                    rule,
+                                    client,
+                                    localClient,
+                                    remote,
+                                    destination,
+                                    overwrite = false,
+                                    errors,
+                                    plan,
+                                    operationResults
+                                ) != null
+                            ) {
+                                downloads++
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+        return SyncPlanSummary(uploads = uploads, downloads = downloads)
+    }
+
+    private suspend fun syncPhoneToRemoteMove(
+        rule: SyncRule,
+        client: RemoteFileClient,
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
+    ): PhoneMoveUploadResult {
+        var uploads = 0
+        val uploadedPhotos = mutableListOf<PhotoItem>()
+        val uploadedLocalPaths = mutableSetOf<String>()
+        when (rule.targetType) {
+            SyncTargetType.ALBUM -> {
+                val albumId = rule.albumId
+                if (albumId.isNullOrBlank()) {
+                    errors += formatRuleError(rule, "相册标识不存在")
+                    return PhoneMoveUploadResult(rule, SyncPlanSummary())
+                }
+                val photos = mediaRepository.scanAlbumForSync(albumId).getOrElse { error ->
+                    errors += formatRuleError(rule, error.message ?: "本地相册扫描失败")
+                    return PhoneMoveUploadResult(rule, SyncPlanSummary())
+                }
+                photos.forEach { photo ->
+                    if (isCancellationRequested(errors)) return@forEach
+                    updateRuleProgress(SyncProgressPhase.UPLOADING, rule, uploads, photo.displayName)
+                    val input = context.contentResolver.openInputStream(photo.uri)
+                    if (input == null) {
+                        val message = "无法读取：${photo.displayName}"
+                        errors += message
+                        val remotePath = childRemotePath(rule.remotePath, photo.displayName)
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, photo.displayName, remotePath, SyncOperationStatus.FAILED, message)
+                        return@forEach
+                    }
+                    val remotePath = childRemotePath(rule.remotePath, photo.displayName)
+                    val upload = input.use { client.upload(remotePath, it, photo.size) }
+                    if (upload.isSuccess && verifyRemoteFile(client, remotePath, photo.size)) {
+                        uploads++
+                        uploadedPhotos += photo
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, photo.displayName, remotePath, SyncOperationStatus.SUCCESS)
+                    } else {
+                        val message = upload.exceptionOrNull()?.message ?: "上传校验失败：${photo.displayName}"
+                        errors += message
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, photo.displayName, remotePath, SyncOperationStatus.FAILED, message)
+                    }
+                }
+            }
+            SyncTargetType.LOCAL_DIRECTORY -> {
+                val treeUri = rule.localTreeUri
+                if (treeUri.isNullOrBlank()) {
+                    errors += formatRuleError(rule, "本地目录授权不存在")
                     return PhoneMoveUploadResult(rule, SyncPlanSummary())
                 }
                 val localClient = LocalTreeFileClient(context, treeUri)
-                localClient.listFiles().forEach { entry ->
+                val localFiles = localClient.scanFiles().getOrElse { error ->
+                    errors += formatRuleError(rule, error.message ?: "本地目录扫描失败")
+                    return PhoneMoveUploadResult(rule, SyncPlanSummary())
+                }
+                localFiles.forEach { entry ->
+                    if (isCancellationRequested(errors)) return@forEach
+                    updateRuleProgress(SyncProgressPhase.UPLOADING, rule, uploads, entry.relativePath)
                     val input = localClient.openInput(entry)
                     if (input == null) {
-                        errors += "无法读取：${entry.relativePath}"
+                        val message = "无法读取：${entry.relativePath}"
+                        errors += message
+                        val remotePath = childRemotePath(rule.remotePath, entry.relativePath)
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, entry.relativePath, remotePath, SyncOperationStatus.FAILED, message)
                         return@forEach
                     }
-                    val upload = input.use { client.upload(childRemotePath(rule.remotePath, entry.relativePath), it, entry.size) }
-                    if (upload.isSuccess) {
+                    val remotePath = childRemotePath(rule.remotePath, entry.relativePath)
+                    val upload = input.use { client.upload(remotePath, it, entry.size) }
+                    if (upload.isSuccess && verifyRemoteFile(client, remotePath, entry.size)) {
                         uploads++
                         uploadedLocalPaths += entry.relativePath
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, entry.relativePath, remotePath, SyncOperationStatus.SUCCESS)
                     } else {
-                        errors += upload.exceptionOrNull()?.message ?: "上传失败：${entry.relativePath}"
+                        val message = upload.exceptionOrNull()?.message ?: "上传校验失败：${entry.relativePath}"
+                        errors += message
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.UPLOAD_LOCAL_TO_REMOTE, entry.relativePath, remotePath, SyncOperationStatus.FAILED, message)
                     }
                 }
             }
@@ -428,11 +3391,12 @@ class SyncRepository(
     private suspend fun applyPhoneMoveLocalTrash(
         results: List<PhoneMoveUploadResult>,
         expectedByTarget: Map<String, Int>,
-        errors: MutableList<String>
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
     ): SyncStepResult {
         var localTrash = 0
-        var pendingTrashIntent: android.app.PendingIntent? = null
-        var pendingTrashCount = 0
+        val pendingTrashRequests = mutableListOf<SyncPendingTrashRequest>()
         results.groupBy { it.rule.targetId }.forEach { (targetId, targetResults) ->
             val expected = expectedByTarget[targetId] ?: targetResults.size
             if (targetResults.size < expected) return@forEach
@@ -444,20 +3408,80 @@ class SyncRepository(
                     )
                     val photosById = targetResults.flatMap { it.uploadedPhotos }.associateBy { it.id }
                     val photosToTrash = idsToTrash.mapNotNull { photosById[it] }
-                    when (val trash = mediaRepository.createBatchTrashRequest(photosToTrash)) {
-                        MediaOperationResult.Success -> localTrash += photosToTrash.size
-                        is MediaOperationResult.PermissionRequired -> {
-                            pendingTrashIntent = trash.pendingIntent
-                            pendingTrashCount += photosToTrash.size
-                            localTrash += photosToTrash.size
+                    if (isCancellationRequested(errors)) return@forEach
+                    updateRuleProgress(SyncProgressPhase.TRASHING_LOCAL, targetResults.first().rule, 0, "本地媒体回收 ${photosToTrash.size} 个文件")
+                    val trashOperationsByPhoto = mutableMapOf<PhotoItem, SyncOperation>()
+                    val batchDecision = SyncSourceTrashBatchGate.evaluate(
+                        items = photosToTrash,
+                        operationForItem = { photo ->
+                            findTargetPlanOperation(plan, targetId, SyncOperationType.TRASH_LOCAL, photo.displayName, null)
+                                ?.also { operation -> trashOperationsByPhoto[photo] = operation }
+                        },
+                        existingResults = operationResults,
+                        missingPlanMessage = { photo -> "本地回收计划不存在：${photo.displayName}" },
+                        cancelled = isCancellationRequested(errors),
+                        expectedOperationsById = plan.operations.associateBy { it.id }
+                    )
+                    errors += batchDecision.missingPlanMessages
+                    batchDecision.skippedResults.forEach { result ->
+                        appendOperationResult(plan, operationResults, result)
+                    }
+                    if (!batchDecision.hasRunnableItems) return@forEach
+                    if (isCancellationRequested(errors)) return@forEach
+                    val runnablePhotos = batchDecision.runnableItems
+                    val tracked = prepareMediaTrashBatch(
+                        rule = targetResults.first().rule,
+                        photos = runnablePhotos,
+                        operationsByPhoto = trashOperationsByPhoto
+                    ).getOrElse { error ->
+                        val message = "无法登记系统回收操作：${error.message ?: targetResults.first().rule.targetName}"
+                        errors += message
+                        runnablePhotos.forEach { photo ->
+                            trashOperationsByPhoto[photo]?.let { operation ->
+                                appendOperationResult(
+                                    plan,
+                                    operationResults,
+                                    SyncOperationResult(operation, SyncOperationStatus.FAILED, message)
+                                )
+                            }
                         }
-                        is MediaOperationResult.Failed -> errors += trash.message
+                        return@forEach
+                    }
+                    when (val trash = mediaRepository.createBatchTrashRequest(runnablePhotos)) {
+                        MediaOperationResult.Success -> {
+                            markMediaTrashPermanentlyDeleted(tracked.records)
+                            localTrash += runnablePhotos.size
+                            runnablePhotos.forEach { photo ->
+                                trashOperationsByPhoto[photo]?.let { operation ->
+                                    appendOperationResult(plan, operationResults, SyncOperationResult(operation, SyncOperationStatus.SUCCESS))
+                                }
+                            }
+                        }
+                        is MediaOperationResult.PermissionRequired -> {
+                            pendingTrashRequests += tracked.toPendingRequest(trash.pendingIntent)
+                            val message = "等待系统回收站确认：${runnablePhotos.size} 个文件"
+                            errors += message
+                            runnablePhotos.forEach { photo ->
+                                trashOperationsByPhoto[photo]?.let { operation ->
+                                    appendOperationResult(plan, operationResults, SyncOperationResult(operation, SyncOperationStatus.PENDING_AUTHORIZATION, message))
+                                }
+                            }
+                        }
+                        is MediaOperationResult.Failed -> {
+                            tracked.records.forEach { record -> markTrashRecordFailed(record, trash.message) }
+                            errors += trash.message
+                            runnablePhotos.forEach { photo ->
+                                trashOperationsByPhoto[photo]?.let { operation ->
+                                    appendOperationResult(plan, operationResults, SyncOperationResult(operation, SyncOperationStatus.FAILED, trash.message))
+                                }
+                            }
+                        }
                     }
                 }
                 SyncTargetType.LOCAL_DIRECTORY -> {
                     val treeUri = targetResults.first().rule.localTreeUri
                     if (treeUri.isNullOrBlank()) {
-                        errors += "本地目录授权不存在：${targetResults.first().rule.targetName}"
+                        errors += formatRuleError(targetResults.first().rule, "本地目录授权不存在")
                         return@forEach
                     }
                     val pathsToTrash = SyncMoveTrashPlanner.commonLocalPaths(
@@ -465,15 +3489,44 @@ class SyncRepository(
                         expectedRuleCount = expected
                     )
                     val localClient = LocalTreeFileClient(context, treeUri)
-                    val currentFiles = localClient.listFiles().associateBy { it.relativePath }
-                    pathsToTrash.forEach { path ->
+                    val currentFiles = localClient.scanFiles().getOrElse { error ->
+                        errors += formatRuleError(
+                            targetResults.first().rule,
+                            error.message ?: "本地目录回收前扫描失败，已保留源文件"
+                        )
+                        return@forEach
+                    }.associateBy { it.relativePath }
+                    val trashOperationsByPath = mutableMapOf<String, SyncOperation>()
+                    val batchDecision = SyncSourceTrashBatchGate.evaluate(
+                        items = pathsToTrash.toList(),
+                        operationForItem = { path: String ->
+                            findTargetPlanOperation(plan, targetId, SyncOperationType.TRASH_LOCAL, path, null)
+                                ?.also { operation -> trashOperationsByPath[path] = operation }
+                        },
+                        existingResults = operationResults,
+                        missingPlanMessage = { path: String -> "本地回收计划不存在：$path" },
+                        cancelled = isCancellationRequested(errors),
+                        expectedOperationsById = plan.operations.associateBy { it.id }
+                    )
+                    errors += batchDecision.missingPlanMessages
+                    batchDecision.skippedResults.forEach { result ->
+                        appendOperationResult(plan, operationResults, result)
+                    }
+                    if (!batchDecision.hasRunnableItems) return@forEach
+                    batchDecision.runnableItems.forEach { path ->
+                        if (isCancellationRequested(errors)) return@forEach
+                        updateRuleProgress(SyncProgressPhase.TRASHING_LOCAL, targetResults.first().rule, localTrash, path)
                         val entry = currentFiles[path]
+                        val trashOperation = trashOperationsByPath[path] ?: return@forEach
                         if (entry == null) {
-                            errors += "本地文件不存在，无法移入回收站：$path"
-                        } else if (localClient.moveToTrash(entry)) {
-                            localTrash++
+                            val result = SyncLocalTrashResult.forDirectoryEntry(trashOperation, path, entryExists = false, movedToTrash = false)
+                            result.message?.let { errors += it }
+                            appendOperationResult(plan, operationResults, result)
                         } else {
-                            errors += "无法移入本地回收站：$path"
+                            val result = moveLocalTreeToTrash(trashOperation, targetResults.first().rule, localClient, entry)
+                            if (result.status == SyncOperationStatus.SUCCESS) localTrash++
+                            result.message?.let { errors += it }
+                            appendOperationResult(plan, operationResults, result)
                         }
                     }
                 }
@@ -481,21 +3534,24 @@ class SyncRepository(
         }
         return SyncStepResult(
             summary = SyncPlanSummary(localTrash = localTrash),
-            pendingTrashIntent = pendingTrashIntent,
-            pendingTrashCount = pendingTrashCount
+            pendingTrashIntent = pendingTrashRequests.firstOrNull()?.pendingIntent,
+            pendingTrashCount = pendingTrashRequests.sumOf { it.count },
+            pendingTrashRequests = pendingTrashRequests
         )
     }
 
     private suspend fun syncRemoteToPhoneMove(
         rule: SyncRule,
         client: RemoteFileClient,
-        errors: MutableList<String>
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>
     ): SyncPlanSummary {
         var downloads = 0
         var remoteTrash = 0
         val remoteFilesResult = remoteFilesForRule(rule, client)
         if (remoteFilesResult.isFailure) {
-            errors += remoteFilesResult.exceptionOrNull()?.message ?: "远程目录扫描失败：${rule.remotePath}"
+            errors += formatRuleError(rule, remoteFilesResult.exceptionOrNull()?.message ?: "远程目录扫描失败：${rule.remotePath}")
             return SyncPlanSummary()
         }
         val remoteFiles = remoteFilesResult.getOrDefault(emptyList())
@@ -503,42 +3559,102 @@ class SyncRepository(
             SyncTargetType.ALBUM -> {
                 val localPath = rule.localRelativePath ?: "Pictures/${rule.targetName}/"
                 remoteFiles.forEach { remote ->
+                    if (isCancellationRequested(errors)) return@forEach
+                    updateRuleProgress(SyncProgressPhase.DOWNLOADING, rule, downloads, remote.name)
                     val download = client.download(remote.path)
                     val input = download.getOrNull()
                     if (input == null) {
-                        errors += download.exceptionOrNull()?.message ?: "下载失败：${remote.path}"
+                        val message = download.exceptionOrNull()?.message ?: "下载失败：${remote.path}"
+                        errors += message
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, relativeRemotePath(rule, remote.path).ifBlank { remote.name }, SyncOperationStatus.FAILED, message)
                         return@forEach
                     }
                     val inserted = input.use { mediaRepository.insertImage(localPath, remote.name, it) }
-                    if (inserted.isSuccess) {
+                    val insertedPhoto = inserted.getOrNull()
+                    if (insertedPhoto != null && insertedPhoto.size == remote.size) {
                         downloads++
-                        if (client.moveToTrash(remote.path).isSuccess) remoteTrash++ else errors += "无法移入远程回收目录：${remote.path}"
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, relativeRemotePath(rule, remote.path).ifBlank { remote.name }, SyncOperationStatus.SUCCESS)
+                        val trashOperation = findPlanOperation(plan, rule, SyncOperationType.TRASH_REMOTE, remote.path, null)
+                        val trashDecision = SyncSourceTrashGate.evaluate(
+                            operation = trashOperation,
+                            resultsById = operationResults.associateBy { it.operation.id },
+                            cancelled = isCancellationRequested(errors),
+                            missingPlanMessage = formatRuleError(rule, "远程回收计划不存在：${remote.path}"),
+                            expectedOperationsById = plan.operations.associateBy { it.id }
+                        )
+                        trashDecision.errorMessage?.let { errors += it }
+                        trashDecision.operationResult?.let { appendOperationResult(plan, operationResults, it) }
+                        if (!trashDecision.canTrash) return@forEach
+                        updateRuleProgress(SyncProgressPhase.TRASHING_REMOTE, rule, downloads + remoteTrash, remote.name)
+                        val trashResult = appendRemoteTrashResult(
+                            plan = plan,
+                            operationResults = operationResults,
+                            operation = trashOperation ?: return@forEach,
+                            remotePath = remote.path,
+                            client = client,
+                            errors = errors
+                        )
+                        if (trashResult.status == SyncOperationStatus.SUCCESS) {
+                            remoteTrash++
+                        }
                     } else {
-                        errors += inserted.exceptionOrNull()?.message ?: "写入手机相册失败：${remote.name}"
+                        val message = inserted.exceptionOrNull()?.message ?: "写入手机相册校验失败：${remote.name}"
+                        errors += message
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, relativeRemotePath(rule, remote.path).ifBlank { remote.name }, SyncOperationStatus.FAILED, message)
                     }
                 }
             }
             SyncTargetType.LOCAL_DIRECTORY -> {
                 val treeUri = rule.localTreeUri
                 if (treeUri.isNullOrBlank()) {
-                    errors += "本地目录授权不存在：${rule.targetName}"
+                    errors += formatRuleError(rule, "本地目录授权不存在")
                     return SyncPlanSummary()
                 }
                 val localClient = LocalTreeFileClient(context, treeUri)
                 remoteFiles.forEach { remote ->
+                    if (isCancellationRequested(errors)) return@forEach
+                    updateRuleProgress(SyncProgressPhase.DOWNLOADING, rule, downloads, remote.name)
                     val download = client.download(remote.path)
                     val input = download.getOrNull()
                     if (input == null) {
-                        errors += download.exceptionOrNull()?.message ?: "下载失败：${remote.path}"
+                        val message = download.exceptionOrNull()?.message ?: "下载失败：${remote.path}"
+                        errors += message
+                        val localName = relativeRemotePath(rule, remote.path)
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, localName.ifBlank { remote.name }, SyncOperationStatus.FAILED, message)
                         return@forEach
                     }
                     val localName = relativeRemotePath(rule, remote.path)
                     val writtenPath = input.use { localClient.writeNewFile(localName.ifBlank { remote.name }, it) }
-                    if (writtenPath != null) {
+                    if (writtenPath != null && verifyLocalTreeFile(localClient, writtenPath, remote.size)) {
                         downloads++
-                        if (client.moveToTrash(remote.path).isSuccess) remoteTrash++ else errors += "无法移入远程回收目录：${remote.path}"
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, writtenPath, SyncOperationStatus.SUCCESS)
+                        val trashOperation = findPlanOperation(plan, rule, SyncOperationType.TRASH_REMOTE, remote.path, null)
+                        val trashDecision = SyncSourceTrashGate.evaluate(
+                            operation = trashOperation,
+                            resultsById = operationResults.associateBy { it.operation.id },
+                            cancelled = isCancellationRequested(errors),
+                            missingPlanMessage = formatRuleError(rule, "远程回收计划不存在：${remote.path}"),
+                            expectedOperationsById = plan.operations.associateBy { it.id }
+                        )
+                        trashDecision.errorMessage?.let { errors += it }
+                        trashDecision.operationResult?.let { appendOperationResult(plan, operationResults, it) }
+                        if (!trashDecision.canTrash) return@forEach
+                        updateRuleProgress(SyncProgressPhase.TRASHING_REMOTE, rule, downloads + remoteTrash, remote.name)
+                        val trashResult = appendRemoteTrashResult(
+                            plan = plan,
+                            operationResults = operationResults,
+                            operation = trashOperation ?: return@forEach,
+                            remotePath = remote.path,
+                            client = client,
+                            errors = errors
+                        )
+                        if (trashResult.status == SyncOperationStatus.SUCCESS) {
+                            remoteTrash++
+                        }
                     } else {
-                        errors += "写入本地目录失败：${remote.name}"
+                        val message = "写入本地目录校验失败：${remote.name}"
+                        errors += message
+                        recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, localName.ifBlank { remote.name }, SyncOperationStatus.FAILED, message)
                     }
                 }
             }
@@ -550,13 +3666,24 @@ class SyncRepository(
     private suspend fun syncTwoWay(
         rule: SyncRule,
         client: RemoteFileClient,
-        errors: MutableList<String>
+        errors: MutableList<String>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        conflictPolicies: Map<String, SyncConflictPolicy>
     ): SyncStepResult {
         val errorsBeforeRule = errors.size
-        val previous = fileStateDao.getStatesForRule(rule.id).associateBy { it.localKey ?: relativeRemotePath(rule, it.remotePath) }
+        val previousIndex = SyncSnapshotIndex.build(
+            states = fileStateDao.getStatesForRule(rule.id),
+            localKey = { it.localKey },
+            remotePath = { it.remotePath },
+            remoteRelativePath = { path -> relativeRemotePath(rule, path) },
+            isRemotePathInScope = { path -> SyncPathRules.isRemotePathUnderRoot(rule.remotePath, path) }
+        )
+        val previous = previousIndex.primaryByKey
+        val previousLookup = previousIndex.lookupByKey
         val remoteFilesResult = remoteFilesForRule(rule, client)
         if (remoteFilesResult.isFailure) {
-            errors += remoteFilesResult.exceptionOrNull()?.message ?: "远程目录扫描失败：${rule.remotePath}"
+            errors += formatRuleError(rule, remoteFilesResult.exceptionOrNull()?.message ?: "远程目录扫描失败：${rule.remotePath}")
             return SyncStepResult()
         }
         val remoteFiles = remoteFilesResult.getOrDefault(emptyList())
@@ -566,94 +3693,76 @@ class SyncRepository(
         var localTrash = 0
         var remoteTrash = 0
         var conflicts = 0
-        var pendingTrashIntent: android.app.PendingIntent? = null
-        var pendingTrashCount = 0
+        val pendingTrashRequests = mutableListOf<SyncPendingTrashRequest>()
         val nextStates = mutableListOf<SyncFileStateEntity>()
 
         when (rule.targetType) {
             SyncTargetType.LOCAL_DIRECTORY -> {
                 val treeUri = rule.localTreeUri
                 if (treeUri.isNullOrBlank()) {
-                    errors += "本地目录授权不存在：${rule.targetName}"
+                    errors += formatRuleError(rule, "本地目录授权不存在")
                     return SyncStepResult()
                 }
                 val localClient = LocalTreeFileClient(context, treeUri)
-                val localByKey = localClient.listFiles().associateBy { it.relativePath }
-                val processedKeys = mutableSetOf<String>()
-                previous.forEach { (oldKey, oldState) ->
-                    val localOld = localByKey[oldKey]
-                    val remoteOld = remoteByKey[oldKey]
+                    val localFiles = localClient.scanFiles().getOrElse { error ->
+                        errors += formatRuleError(rule, error.message ?: "本地目录扫描失败")
+                        return SyncStepResult()
+                    }
+                    val localByKey = localFiles.associateBy { it.relativePath }
+                    val processedKeys = mutableSetOf<String>()
+                    previous.forEach { (oldKey, oldState) ->
+                        if (isCancellationRequested(errors)) return@forEach
+                        val localOld = localByKey[oldKey]
+                        val remoteOld = remoteByKey[oldKey]
                     if (localOld != null && remoteOld == null) {
                         val renamedRemote = remoteByKey.entries.firstOrNull { (newKey, remote) ->
-                            newKey !in previous && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(remote.size, null, oldState.size, oldState.contentHash)
+                            newKey !in previousLookup && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(remote.size, null, oldState.size, oldState.contentHash)
                         }
                         if (renamedRemote != null) {
-                            val input = client.download(renamedRemote.value.path).getOrNull()
-                            if (input == null) {
-                                errors += "下载远程改名文件失败：${renamedRemote.value.path}"
-                            } else {
-                                val writtenPath = input.use { localClient.writeNewFile(renamedRemote.key, it) }
-                                if (writtenPath != null) {
-                                    downloads++
-                                    if (localClient.moveToTrash(localOld)) localTrash++ else errors += "无法移入本地回收站：${localOld.relativePath}"
-                                    nextStates += syncState(rule.id, writtenPath, renamedRemote.value.path, writtenPath.substringAfterLast('/'), renamedRemote.value.size, renamedRemote.value.modifiedAt)
-                                    processedKeys += oldKey
-                                    processedKeys += renamedRemote.key
-                                    processedKeys += writtenPath
-                                } else {
-                                    errors += "写入远程改名文件失败：${renamedRemote.key}"
-                                }
+                            val writtenPath = downloadRemoteToLocalDirectory(rule, client, localClient, renamedRemote.value, renamedRemote.key, overwrite = false, errors, plan, operationResults)
+                            if (writtenPath != null) {
+                                downloads++
+                                if (trashLocalDirectoryEntry(rule, localClient, localOld, errors, plan, operationResults)) localTrash++
+                                nextStates += syncState(rule.id, writtenPath, renamedRemote.value.path, writtenPath.substringAfterLast('/'), renamedRemote.value.size, renamedRemote.value.modifiedAt)
+                                processedKeys += oldKey
+                                processedKeys += renamedRemote.key
+                                processedKeys += writtenPath
                             }
                         }
                     } else if (localOld == null && remoteOld != null) {
                         val renamedLocal = localByKey.entries.firstOrNull { (newKey, local) ->
-                            newKey !in previous && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(local.size, localEntryHash(localClient, local), oldState.size, oldState.contentHash)
+                            newKey !in previousLookup && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(local.size, localEntryHash(localClient, local), oldState.size, oldState.contentHash)
                         }
                         if (renamedLocal != null) {
-                            val input = localClient.openInput(renamedLocal.value)
-                            if (input == null) {
-                                errors += "无法读取本地改名文件：${renamedLocal.value.relativePath}"
-                            } else {
-                                val newRemotePath = childRemotePath(rule.remotePath, renamedLocal.key)
-                                val upload = input.use { client.upload(newRemotePath, it, renamedLocal.value.size) }
-                                if (upload.isSuccess) {
-                                    uploads++
-                                    if (client.moveToTrash(remoteOld.path).isSuccess) remoteTrash++ else errors += "无法移入远程回收目录：${remoteOld.path}"
-                                    nextStates += syncState(rule.id, renamedLocal.key, newRemotePath, renamedLocal.value.name, renamedLocal.value.size, renamedLocal.value.modifiedAt, localEntryHash(localClient, renamedLocal.value))
-                                    processedKeys += oldKey
-                                    processedKeys += renamedLocal.key
-                                } else {
-                                    errors += upload.exceptionOrNull()?.message ?: "上传本地改名文件失败：${renamedLocal.value.relativePath}"
-                                }
+                            val newRemotePath = childRemotePath(rule.remotePath, renamedLocal.key)
+                            if (uploadLocalDirectoryEntry(rule, client, localClient, renamedLocal.value, newRemotePath, errors, plan, operationResults)) {
+                                uploads++
+                                if (trashRemoteEntry(rule, client, remoteOld, errors, plan, operationResults)) remoteTrash++
+                                nextStates += syncState(rule.id, renamedLocal.key, newRemotePath, renamedLocal.value.name, renamedLocal.value.size, renamedLocal.value.modifiedAt, localEntryHash(localClient, renamedLocal.value))
+                                processedKeys += oldKey
+                                processedKeys += renamedLocal.key
                             }
                         }
                     }
-                }
-                val keys = (localByKey.keys + remoteByKey.keys + previous.keys).toSortedSet()
-                keys.filterNot { it in processedKeys }.forEach { key ->
-                    val local = localByKey[key]
-                    val remote = remoteByKey[key]
-                    val old = previous[key]
+                    }
+                    val keys = (localByKey.keys + remoteByKey.keys + previousLookup.keys).toSortedSet()
+                    keys.filterNot { it in processedKeys }.forEach { key ->
+                        if (isCancellationRequested(errors)) return@forEach
+                        val local = localByKey[key]
+                        val remote = remoteByKey[key]
+                    val old = previousLookup[key]
                     when {
                         local != null && remote == null && old == null -> {
-                            val input = localClient.openInput(local)
-                            if (input == null) errors += "无法读取：${local.relativePath}" else {
-                                val upload = input.use { client.upload(childRemotePath(rule.remotePath, local.relativePath), it, local.size) }
-                                if (upload.isSuccess) uploads++ else errors += upload.exceptionOrNull()?.message ?: "上传失败：${local.relativePath}"
-                            }
+                            if (uploadLocalDirectoryEntry(rule, client, localClient, local, childRemotePath(rule.remotePath, local.relativePath), errors, plan, operationResults)) uploads++
                         }
                         local == null && remote != null && old == null -> {
-                            val download = client.download(remote.path)
-                            val input = download.getOrNull()
-                            if (input == null) errors += download.exceptionOrNull()?.message ?: "下载失败：${remote.path}" else {
-                                if (input.use { localClient.writeNewFile(key, it) } != null) downloads++ else errors += "写入本地目录失败：$key"
-                            }
+                            if (downloadRemoteToLocalDirectory(rule, client, localClient, remote, key, overwrite = false, errors, plan, operationResults) != null) downloads++
                         }
                         local != null && remote == null && old != null -> {
-                            if (localClient.moveToTrash(local)) localTrash++ else errors += "无法移入本地回收站：${local.relativePath}"
+                            if (trashLocalDirectoryEntry(rule, localClient, local, errors, plan, operationResults)) localTrash++
                         }
                         local == null && remote != null && old != null -> {
-                            if (client.moveToTrash(remote.path).isSuccess) remoteTrash++ else errors += "无法移入远程回收目录：${remote.path}"
+                            if (trashRemoteEntry(rule, client, remote, errors, plan, operationResults)) remoteTrash++
                         }
                         local != null && remote != null -> {
                             when (SyncChangePlanner.decide(
@@ -667,149 +3776,155 @@ class SyncRepository(
                             )) {
                                 SyncChangeDecision.DOWNLOAD_CONFLICT_COPY -> {
                                     val errorsBeforeConflict = errors.size
-                                    val remoteInput = client.download(remote.path).getOrNull()
-                                    if (remoteInput == null) {
-                                        errors += "下载冲突副本失败：${remote.path}"
-                                    } else {
-                                        val remoteConflictName = SyncPathRules.conflictPath(key, "remote")
-                                        val writtenPath = remoteInput.use { localClient.writeNewFile(remoteConflictName, it) }
-                                        if (writtenPath != null) {
-                                            downloads++
-                                            nextStates += syncState(rule.id, writtenPath, remote.path, writtenPath.substringAfterLast('/'), remote.size, remote.modifiedAt)
-                                        } else {
-                                            errors += "写入冲突副本失败：$remoteConflictName"
+                                    val selectedPolicy = conflictPolicyFor(rule, key, conflictPolicies)
+                                    when (selectedPolicy.toResolution()) {
+                                        SyncConflictResolution.KEEP_BOTH -> {
+                                            val conflictTimestamp = maxOf(local.modifiedAt, remote.modifiedAt)
+                                            val remoteConflictName = SyncPathRules.conflictPath(key, "remote", conflictTimestamp)
+                                            val writtenPath = downloadRemoteToLocalDirectory(rule, client, localClient, remote, remoteConflictName, overwrite = false, errors, plan, operationResults)
+                                            if (writtenPath != null) {
+                                                downloads++
+                                                nextStates += syncState(rule.id, writtenPath, remote.path, writtenPath.substringAfterLast('/'), remote.size, remote.modifiedAt)
+                                            }
+                                            val localConflictRemotePath = childRemotePath(
+                                                rule.remotePath,
+                                                SyncPathRules.conflictPath(key, "local", conflictTimestamp)
+                                            )
+                                            if (uploadLocalDirectoryEntry(rule, client, localClient, local, localConflictRemotePath, errors, plan, operationResults)) {
+                                                uploads++
+                                                nextStates += syncState(rule.id, local.relativePath, localConflictRemotePath, local.name, local.size, local.modifiedAt, localEntryHash(localClient, local))
+                                            }
                                         }
-                                    }
-                                    val localInput = localClient.openInput(local)
-                                    if (localInput == null) {
-                                        errors += "无法读取本地冲突文件：${local.relativePath}"
-                                    } else {
-                                        val localConflictRemotePath = childRemotePath(rule.remotePath, SyncPathRules.conflictPath(key, "local"))
-                                        val upload = localInput.use { client.upload(localConflictRemotePath, it, local.size) }
-                                        if (upload.isSuccess) {
-                                            uploads++
-                                            nextStates += syncState(rule.id, local.relativePath, localConflictRemotePath, local.name, local.size, local.modifiedAt, localEntryHash(localClient, local))
-                                        } else {
-                                            errors += upload.exceptionOrNull()?.message ?: "上传本地冲突副本失败：${local.relativePath}"
+                                        SyncConflictResolution.PREFER_LOCAL -> {
+                                            if (uploadLocalDirectoryEntry(rule, client, localClient, local, remote.path, errors, plan, operationResults)) {
+                                                uploads++
+                                            }
                                         }
+                                        SyncConflictResolution.PREFER_REMOTE -> {
+                                            if (downloadRemoteToLocalDirectory(rule, client, localClient, remote, key, overwrite = true, errors, plan, operationResults) != null) {
+                                                downloads++
+                                            }
+                                        }
+                                        SyncConflictResolution.SKIP -> Unit
                                     }
-                                    if (errors.size == errorsBeforeConflict) conflicts++
+                                    if (errors.size == errorsBeforeConflict) {
+                                        conflicts++
+                                        recordOperationResult(
+                                            plan,
+                                            operationResults,
+                                            rule,
+                                            SyncOperationType.CONFLICT_COPY,
+                                            key,
+                                            null,
+                                            SyncOperationStatus.SUCCESS,
+                                            if (selectedPolicy == SyncConflictPolicy.SKIP) "按本次选择跳过冲突" else null
+                                        )
+                                    } else {
+                                        recordOperationResult(plan, operationResults, rule, SyncOperationType.CONFLICT_COPY, key, null, SyncOperationStatus.FAILED, "冲突副本处理失败：$key")
+                                    }
                                 }
                                 SyncChangeDecision.UPLOAD_LOCAL -> {
-                                    val input = localClient.openInput(local)
-                                    if (input == null) errors += "无法读取：${local.relativePath}" else {
-                                        val upload = input.use { client.upload(remote.path, it, local.size) }
-                                        if (upload.isSuccess) uploads++ else errors += upload.exceptionOrNull()?.message ?: "上传失败：${local.relativePath}"
-                                    }
+                                    if (uploadLocalDirectoryEntry(rule, client, localClient, local, remote.path, errors, plan, operationResults)) uploads++
                                 }
                                 SyncChangeDecision.DOWNLOAD_REMOTE, SyncChangeDecision.DOWNLOAD_REMOTE_AND_TRASH_LOCAL -> {
-                                    val input = client.download(remote.path).getOrNull()
-                                    if (input == null) errors += "下载失败：${remote.path}" else {
-                                        if (input.use { localClient.writeFile(key, it) }) downloads++ else errors += "写入本地目录失败：$key"
-                                    }
+                                    if (downloadRemoteToLocalDirectory(rule, client, localClient, remote, key, overwrite = true, errors, plan, operationResults) != null) downloads++
                                 }
                                 SyncChangeDecision.NONE -> Unit
                             }
                         }
                     }
+                    }
+                    if (!isCancellationRequested(errors)) {
+                        localClient.scanFiles().fold(
+                            onSuccess = { refreshedFiles ->
+                                refreshedFiles.forEach { local ->
+                                    nextStates += syncState(rule.id, local.relativePath, childRemotePath(rule.remotePath, local.relativePath), local.name, local.size, local.modifiedAt, localEntryHash(localClient, local))
+                                }
+                            },
+                            onFailure = { error ->
+                                errors += formatRuleError(
+                                    rule,
+                                    error.message ?: "同步后无法重新扫描本地目录，已保留旧快照"
+                                )
+                            }
+                        )
+                    }
                 }
-                localClient.listFiles().forEach { local ->
-                    nextStates += syncState(rule.id, local.relativePath, childRemotePath(rule.remotePath, local.relativePath), local.name, local.size, local.modifiedAt, localEntryHash(localClient, local))
+                SyncTargetType.ALBUM -> {
+                val albumId = rule.albumId
+                if (albumId.isNullOrBlank()) {
+                    errors += formatRuleError(rule, "相册标识不存在")
+                    return SyncStepResult()
                 }
-            }
-            SyncTargetType.ALBUM -> {
-                val photos = rule.albumId?.let { mediaRepository.loadPhotos(it, limit = Int.MAX_VALUE).getOrDefault(emptyList()) }.orEmpty()
+                val photos = mediaRepository.scanAlbumForSync(albumId).getOrElse { error ->
+                    errors += formatRuleError(rule, error.message ?: "本地相册扫描失败")
+                    return SyncStepResult()
+                }
                 val localByKey = photos.associateBy { it.displayName }
-                val processedKeys = mutableSetOf<String>()
-                val localTrashPhotos = mutableListOf<com.local.slidebox.data.model.PhotoItem>()
-                previous.forEach { (oldKey, oldState) ->
-                    val localOld = localByKey[oldKey]
-                    val remoteOld = remoteByKey[oldKey]
+                    val processedKeys = mutableSetOf<String>()
+                    val localTrashPhotos = mutableListOf<com.local.slidebox.data.model.PhotoItem>()
+                    previous.forEach { (oldKey, oldState) ->
+                        if (isCancellationRequested(errors)) return@forEach
+                        val localOld = localByKey[oldKey]
+                        val remoteOld = remoteByKey[oldKey]
                     if (localOld != null && remoteOld == null) {
                         val renamedRemote = remoteByKey.entries.firstOrNull { (newKey, remote) ->
-                            newKey !in previous && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(remote.size, null, oldState.size, oldState.contentHash)
+                            newKey !in previousLookup && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(remote.size, null, oldState.size, oldState.contentHash)
                         }
                         if (renamedRemote != null) {
-                            val input = client.download(renamedRemote.value.path).getOrNull()
-                            if (input == null) {
-                                errors += "下载远程改名文件失败：${renamedRemote.value.path}"
-                            } else {
-                                val inserted = input.use { mediaRepository.insertImage(rule.localRelativePath ?: "Pictures/${rule.targetName}/", renamedRemote.value.name, it) }
-                                val insertedPhoto = inserted.getOrNull()
-                                if (insertedPhoto != null) {
-                                    downloads++
-                                    localTrashPhotos += localOld
-                                    nextStates += syncState(rule.id, insertedPhoto.displayName, renamedRemote.value.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, renamedRemote.value.modifiedAt), photoHash(insertedPhoto))
-                                    processedKeys += oldKey
-                                    processedKeys += renamedRemote.key
-                                    processedKeys += insertedPhoto.displayName
-                                } else {
-                                    errors += inserted.exceptionOrNull()?.message ?: "写入远程改名文件失败：${renamedRemote.value.name}"
-                                }
+                            val insertedPhoto = downloadRemoteToAlbum(rule, client, renamedRemote.value, renamedRemote.value.name, errors, plan, operationResults)
+                            if (insertedPhoto != null) {
+                                downloads++
+                                localTrashPhotos += localOld
+                                nextStates += syncState(rule.id, insertedPhoto.displayName, renamedRemote.value.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, renamedRemote.value.modifiedAt), photoHash(insertedPhoto))
+                                processedKeys += oldKey
+                                processedKeys += renamedRemote.key
+                                processedKeys += insertedPhoto.displayName
                             }
                         }
                     } else if (localOld == null && remoteOld != null) {
                         val renamedLocal = localByKey.entries.firstOrNull { (newKey, local) ->
-                            newKey !in previous && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(local.size, photoHash(local), oldState.size, oldState.contentHash)
+                            newKey !in previousLookup && newKey !in processedKeys && SyncContentMatcher.matchesSnapshot(local.size, photoHash(local), oldState.size, oldState.contentHash)
                         }
                         if (renamedLocal != null) {
-                            val input = context.contentResolver.openInputStream(renamedLocal.value.uri)
-                            if (input == null) {
-                                errors += "无法读取本地改名文件：${renamedLocal.value.displayName}"
-                            } else {
-                                val newRemotePath = childRemotePath(rule.remotePath, renamedLocal.key)
-                                val upload = input.use { client.upload(newRemotePath, it, renamedLocal.value.size) }
-                                if (upload.isSuccess) {
-                                    uploads++
-                                    if (client.moveToTrash(remoteOld.path).isSuccess) remoteTrash++ else errors += "无法移入远程回收目录：${remoteOld.path}"
-                                    nextStates += syncState(rule.id, renamedLocal.key, newRemotePath, renamedLocal.value.displayName, renamedLocal.value.size, renamedLocal.value.dateModified, photoHash(renamedLocal.value))
-                                    processedKeys += oldKey
-                                    processedKeys += renamedLocal.key
-                                } else {
-                                    errors += upload.exceptionOrNull()?.message ?: "上传本地改名文件失败：${renamedLocal.value.displayName}"
-                                }
+                            val newRemotePath = childRemotePath(rule.remotePath, renamedLocal.key)
+                            if (uploadPhotoToRemote(rule, client, renamedLocal.value, newRemotePath, errors, plan, operationResults)) {
+                                uploads++
+                                if (trashRemoteEntry(rule, client, remoteOld, errors, plan, operationResults)) remoteTrash++
+                                nextStates += syncState(rule.id, renamedLocal.key, newRemotePath, renamedLocal.value.displayName, renamedLocal.value.size, renamedLocal.value.dateModified, photoHash(renamedLocal.value))
+                                processedKeys += oldKey
+                                processedKeys += renamedLocal.key
                             }
                         }
                     }
-                }
-                val keys = (localByKey.keys + remoteByKey.keys + previous.keys).toSortedSet()
-                keys.filterNot { it in processedKeys }.forEach { key ->
-                    val local = localByKey[key]
-                    val remote = remoteByKey[key]
-                    val old = previous[key]
+                    }
+                    val keys = (localByKey.keys + remoteByKey.keys + previousLookup.keys).toSortedSet()
+                    keys.filterNot { it in processedKeys }.forEach { key ->
+                        if (isCancellationRequested(errors)) return@forEach
+                        val local = localByKey[key]
+                        val remote = remoteByKey[key]
+                    val old = previousLookup[key]
                     when {
                         local != null && remote == null && old == null -> {
-                            val input = context.contentResolver.openInputStream(local.uri)
-                            if (input == null) errors += "无法读取：${local.displayName}" else {
-                                val remotePath = childRemotePath(rule.remotePath, local.displayName)
-                                val upload = input.use { client.upload(remotePath, it, local.size) }
-                                if (upload.isSuccess) {
-                                    uploads++
-                                    nextStates += syncState(rule.id, local.displayName, remotePath, local.displayName, local.size, local.dateModified, photoHash(local))
-                                } else {
-                                    errors += upload.exceptionOrNull()?.message ?: "上传失败：${local.displayName}"
-                                }
+                            val remotePath = childRemotePath(rule.remotePath, local.displayName)
+                            if (uploadPhotoToRemote(rule, client, local, remotePath, errors, plan, operationResults)) {
+                                uploads++
+                                nextStates += syncState(rule.id, local.displayName, remotePath, local.displayName, local.size, local.dateModified, photoHash(local))
                             }
                         }
                         local == null && remote != null && old == null -> {
-                            val input = client.download(remote.path).getOrNull()
-                            if (input == null) errors += "下载失败：${remote.path}" else {
-                                val inserted = input.use { mediaRepository.insertImage(rule.localRelativePath ?: "Pictures/${rule.targetName}/", remote.name, it) }
-                                val insertedPhoto = inserted.getOrNull()
-                                if (insertedPhoto != null) {
-                                    downloads++
-                                    nextStates += syncState(rule.id, insertedPhoto.displayName, remote.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, remote.modifiedAt), photoHash(insertedPhoto))
-                                } else {
-                                    errors += inserted.exceptionOrNull()?.message ?: "写入手机相册失败：${remote.name}"
-                                }
+                            val insertedPhoto = downloadRemoteToAlbum(rule, client, remote, remote.name, errors, plan, operationResults)
+                            if (insertedPhoto != null) {
+                                downloads++
+                                nextStates += syncState(rule.id, insertedPhoto.displayName, remote.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, remote.modifiedAt), photoHash(insertedPhoto))
                             }
                         }
                         local != null && remote == null && old != null -> localTrashPhotos += local
                         local == null && remote != null && old != null -> {
-                            if (client.moveToTrash(remote.path).isSuccess) remoteTrash++ else errors += "无法移入远程回收目录：${remote.path}"
+                            if (trashRemoteEntry(rule, client, remote, errors, plan, operationResults)) remoteTrash++
                         }
                         local != null && remote != null -> {
-                            when (SyncChangePlanner.decide(
+                            val decision = SyncChangePlanner.decide(
                                 targetType = rule.targetType,
                                 localSize = local.size,
                                 localModifiedAt = local.dateModified,
@@ -817,88 +3932,192 @@ class SyncRepository(
                                 remoteModifiedAt = remote.modifiedAt,
                                 oldSize = old?.size,
                                 oldModifiedAt = old?.modifiedAt
-                            )) {
+                            )
+                            var remoteWriteSucceeded = false
+                            when (decision) {
                                 SyncChangeDecision.DOWNLOAD_CONFLICT_COPY -> {
                                     val errorsBeforeConflict = errors.size
-                                    val remoteInput = client.download(remote.path).getOrNull()
-                                    if (remoteInput == null) {
-                                        errors += "下载冲突副本失败：${remote.path}"
-                                    } else {
-                                        val remoteConflictName = SyncPathRules.conflictPath(local.displayName, "remote").substringAfterLast('/')
-                                        val inserted = remoteInput.use { mediaRepository.insertImage(rule.localRelativePath ?: "Pictures/${rule.targetName}/", remoteConflictName, it) }
-                                        val insertedPhoto = inserted.getOrNull()
-                                        if (insertedPhoto != null) {
-                                            downloads++
-                                            nextStates += syncState(rule.id, insertedPhoto.displayName, remote.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, remote.modifiedAt), photoHash(insertedPhoto))
-                                        } else {
-                                            errors += inserted.exceptionOrNull()?.message ?: "写入冲突副本失败：$remoteConflictName"
+                                    val selectedPolicy = conflictPolicyFor(rule, key, conflictPolicies)
+                                    when (selectedPolicy.toResolution()) {
+                                        SyncConflictResolution.KEEP_BOTH -> {
+                                            val conflictTimestamp = maxOf(local.dateModified, remote.modifiedAt)
+                                            val remoteConflictName = SyncPathRules.conflictPath(
+                                                local.displayName,
+                                                "remote",
+                                                conflictTimestamp
+                                            ).substringAfterLast('/')
+                                            val insertedPhoto = downloadRemoteToAlbum(rule, client, remote, remoteConflictName, errors, plan, operationResults)
+                                            if (insertedPhoto != null) {
+                                                downloads++
+                                                nextStates += syncState(rule.id, insertedPhoto.displayName, remote.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, remote.modifiedAt), photoHash(insertedPhoto))
+                                            }
+                                            val localConflictRemotePath = childRemotePath(
+                                                rule.remotePath,
+                                                SyncPathRules.conflictPath(
+                                                    local.displayName,
+                                                    "local",
+                                                    conflictTimestamp
+                                                )
+                                            )
+                                            if (uploadPhotoToRemote(rule, client, local, localConflictRemotePath, errors, plan, operationResults)) {
+                                                uploads++
+                                                nextStates += syncState(rule.id, local.displayName, localConflictRemotePath, local.displayName, local.size, local.dateModified, photoHash(local))
+                                            }
                                         }
-                                    }
-                                    val localInput = context.contentResolver.openInputStream(local.uri)
-                                    if (localInput == null) {
-                                        errors += "无法读取本地冲突文件：${local.displayName}"
-                                    } else {
-                                        val localConflictRemotePath = childRemotePath(rule.remotePath, SyncPathRules.conflictPath(local.displayName, "local"))
-                                        val upload = localInput.use { client.upload(localConflictRemotePath, it, local.size) }
-                                        if (upload.isSuccess) {
-                                            uploads++
-                                            nextStates += syncState(rule.id, local.displayName, localConflictRemotePath, local.displayName, local.size, local.dateModified, photoHash(local))
-                                        } else {
-                                            errors += upload.exceptionOrNull()?.message ?: "上传本地冲突副本失败：${local.displayName}"
+                                        SyncConflictResolution.PREFER_LOCAL -> {
+                                            if (uploadPhotoToRemote(rule, client, local, remote.path, errors, plan, operationResults)) {
+                                                uploads++
+                                            }
                                         }
+                                        SyncConflictResolution.PREFER_REMOTE -> {
+                                            val insertedPhoto = downloadRemoteToAlbum(rule, client, remote, remote.name, errors, plan, operationResults)
+                                            if (insertedPhoto != null) {
+                                                remoteWriteSucceeded = true
+                                                downloads++
+                                                localTrashPhotos += local
+                                                nextStates += syncState(rule.id, insertedPhoto.displayName, remote.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, remote.modifiedAt), photoHash(insertedPhoto))
+                                            }
+                                        }
+                                        SyncConflictResolution.SKIP -> Unit
                                     }
-                                    if (errors.size == errorsBeforeConflict) conflicts++
+                                    if (errors.size == errorsBeforeConflict) {
+                                        conflicts++
+                                        recordOperationResult(
+                                            plan,
+                                            operationResults,
+                                            rule,
+                                            SyncOperationType.CONFLICT_COPY,
+                                            local.displayName,
+                                            null,
+                                            SyncOperationStatus.SUCCESS,
+                                            if (selectedPolicy == SyncConflictPolicy.SKIP) "按本次选择跳过冲突" else null
+                                        )
+                                    } else {
+                                        recordOperationResult(plan, operationResults, rule, SyncOperationType.CONFLICT_COPY, local.displayName, null, SyncOperationStatus.FAILED, "冲突副本处理失败：${local.displayName}")
+                                    }
                                 }
                                 SyncChangeDecision.UPLOAD_LOCAL -> {
-                                    val input = context.contentResolver.openInputStream(local.uri)
-                                    if (input == null) {
-                                        errors += "无法读取：${local.displayName}"
-                                    } else {
-                                        val upload = input.use { client.upload(remote.path, it, local.size) }
-                                        if (upload.isSuccess) uploads++ else errors += upload.exceptionOrNull()?.message ?: "上传失败：${local.displayName}"
-                                    }
+                                    if (uploadPhotoToRemote(rule, client, local, remote.path, errors, plan, operationResults)) uploads++
                                 }
                                 SyncChangeDecision.DOWNLOAD_REMOTE, SyncChangeDecision.DOWNLOAD_REMOTE_AND_TRASH_LOCAL -> {
-                                    val input = client.download(remote.path).getOrNull()
-                                    if (input == null) {
-                                        errors += "下载失败：${remote.path}"
-                                    } else {
-                                        val inserted = input.use { mediaRepository.insertImage(rule.localRelativePath ?: "Pictures/${rule.targetName}/", remote.name, it) }
-                                        val insertedPhoto = inserted.getOrNull()
-                                        if (insertedPhoto != null) {
-                                            downloads++
-                                            if (rule.targetType == SyncTargetType.ALBUM) localTrashPhotos += local
-                                            nextStates += syncState(rule.id, insertedPhoto.displayName, remote.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, remote.modifiedAt), photoHash(insertedPhoto))
-                                        } else {
-                                            errors += inserted.exceptionOrNull()?.message ?: "写入手机相册失败：${remote.name}"
-                                        }
+                                    val insertedPhoto = downloadRemoteToAlbum(rule, client, remote, remote.name, errors, plan, operationResults)
+                                    if (insertedPhoto != null) {
+                                        remoteWriteSucceeded = true
+                                        downloads++
+                                        localTrashPhotos += local
+                                        nextStates += syncState(rule.id, insertedPhoto.displayName, remote.path, insertedPhoto.displayName, insertedPhoto.size, maxOf(insertedPhoto.dateModified, remote.modifiedAt), photoHash(insertedPhoto))
                                     }
                                 }
                                 SyncChangeDecision.NONE -> Unit
                             }
-                            nextStates += syncState(rule.id, local.displayName, remote.path, local.displayName, local.size, maxOf(local.dateModified, remote.modifiedAt), photoHash(local))
+                            if (SyncSnapshotStaging.keepExistingAlbumLocalStateAfterDecision(decision, remoteWriteSucceeded)) {
+                                nextStates += syncState(rule.id, local.displayName, remote.path, local.displayName, local.size, maxOf(local.dateModified, remote.modifiedAt), photoHash(local))
+                            }
                         }
                     }
                 }
-                when (val trash = mediaRepository.createBatchTrashRequest(localTrashPhotos)) {
-                    MediaOperationResult.Success -> localTrash += localTrashPhotos.size
-                    is MediaOperationResult.PermissionRequired -> {
-                        pendingTrashIntent = trash.pendingIntent
-                        pendingTrashCount = localTrashPhotos.size
-                        localTrash += localTrashPhotos.size
+                if (isCancellationRequested(errors)) return SyncStepResult(
+                    summary = SyncPlanSummary(uploads = uploads, downloads = downloads, localTrash = localTrash, remoteTrash = remoteTrash, conflicts = conflicts),
+                    pendingTrashIntent = pendingTrashRequests.firstOrNull()?.pendingIntent,
+                    pendingTrashCount = pendingTrashRequests.sumOf { it.count },
+                    pendingTrashRequests = pendingTrashRequests
+                )
+                if (localTrashPhotos.isNotEmpty()) {
+                    val trashOperationsByPhoto = mutableMapOf<PhotoItem, SyncOperation>()
+                    val batchDecision = SyncSourceTrashBatchGate.evaluate(
+                        items = localTrashPhotos,
+                        operationForItem = { photo ->
+                            findPlanOperation(plan, rule, SyncOperationType.TRASH_LOCAL, photo.displayName, null)
+                                ?.also { operation -> trashOperationsByPhoto[photo] = operation }
+                        },
+                        existingResults = operationResults,
+                        missingPlanMessage = { photo -> formatRuleError(rule, "本地回收计划不存在：${photo.displayName}") },
+                        cancelled = isCancellationRequested(errors),
+                        expectedOperationsById = plan.operations.associateBy { it.id }
+                    )
+                    errors += batchDecision.missingPlanMessages
+                    batchDecision.skippedResults.forEach { result ->
+                        appendOperationResult(plan, operationResults, result)
                     }
-                    is MediaOperationResult.Failed -> errors += trash.message
+                    if (!batchDecision.hasRunnableItems) return SyncStepResult(
+                        summary = SyncPlanSummary(uploads = uploads, downloads = downloads, localTrash = localTrash, remoteTrash = remoteTrash, conflicts = conflicts),
+                        pendingTrashIntent = pendingTrashRequests.firstOrNull()?.pendingIntent,
+                        pendingTrashCount = pendingTrashRequests.sumOf { it.count },
+                        pendingTrashRequests = pendingTrashRequests
+                    )
+                    if (isCancellationRequested(errors)) return SyncStepResult(
+                        summary = SyncPlanSummary(uploads = uploads, downloads = downloads, localTrash = localTrash, remoteTrash = remoteTrash, conflicts = conflicts),
+                        pendingTrashIntent = pendingTrashRequests.firstOrNull()?.pendingIntent,
+                        pendingTrashCount = pendingTrashRequests.sumOf { it.count },
+                        pendingTrashRequests = pendingTrashRequests
+                    )
+                    val runnableTrashPhotos = batchDecision.runnableItems
+                    val tracked = prepareMediaTrashBatch(
+                        rule = rule,
+                        photos = runnableTrashPhotos,
+                        operationsByPhoto = trashOperationsByPhoto
+                    ).getOrElse { error ->
+                        val message = "无法登记系统回收操作：${error.message ?: rule.targetName}"
+                        errors += message
+                        runnableTrashPhotos.forEach { photo ->
+                            trashOperationsByPhoto[photo]?.let { operation ->
+                                recordOperationResult(
+                                    plan,
+                                    operationResults,
+                                    rule,
+                                    SyncOperationType.TRASH_LOCAL,
+                                    photo.displayName,
+                                    null,
+                                    SyncOperationStatus.FAILED,
+                                    message
+                                )
+                            }
+                        }
+                        return SyncStepResult(
+                            summary = SyncPlanSummary(uploads = uploads, downloads = downloads, localTrash = localTrash, remoteTrash = remoteTrash, conflicts = conflicts),
+                            pendingTrashIntent = pendingTrashRequests.firstOrNull()?.pendingIntent,
+                            pendingTrashCount = pendingTrashRequests.sumOf { it.count },
+                            pendingTrashRequests = pendingTrashRequests
+                        )
+                    }
+                    when (val trash = mediaRepository.createBatchTrashRequest(runnableTrashPhotos)) {
+                        MediaOperationResult.Success -> {
+                            markMediaTrashPermanentlyDeleted(tracked.records)
+                            localTrash += runnableTrashPhotos.size
+                            runnableTrashPhotos.forEach { photo ->
+                                recordOperationResult(plan, operationResults, rule, SyncOperationType.TRASH_LOCAL, photo.displayName, null, SyncOperationStatus.SUCCESS)
+                            }
+                        }
+                        is MediaOperationResult.PermissionRequired -> {
+                            pendingTrashRequests += tracked.toPendingRequest(trash.pendingIntent)
+                            val message = "等待系统回收站确认：${runnableTrashPhotos.size} 个文件"
+                            errors += message
+                            runnableTrashPhotos.forEach { photo ->
+                                recordOperationResult(plan, operationResults, rule, SyncOperationType.TRASH_LOCAL, photo.displayName, null, SyncOperationStatus.PENDING_AUTHORIZATION, message)
+                            }
+                        }
+                        is MediaOperationResult.Failed -> {
+                            tracked.records.forEach { record -> markTrashRecordFailed(record, trash.message) }
+                            errors += trash.message
+                            runnableTrashPhotos.forEach { photo ->
+                                recordOperationResult(plan, operationResults, rule, SyncOperationType.TRASH_LOCAL, photo.displayName, null, SyncOperationStatus.FAILED, trash.message)
+                            }
+                        }
+                    }
                 }
             }
         }
-        if (errors.size == errorsBeforeRule) {
-            fileStateDao.clearForRule(rule.id)
-            if (nextStates.isNotEmpty()) fileStateDao.upsertAll(nextStates.distinctBy { it.localKey ?: it.remotePath })
-        }
+            if (
+                errors.size == errorsBeforeRule &&
+                SyncRuleCommitPolicy.canWriteTwoWaySnapshot(rule, plan, operationResults, cancelled = cancelRequested.get())
+            ) {
+                commitPreparedSnapshot(rule, nextStates, plan, operationResults, errors)
+            }
         return SyncStepResult(
             summary = SyncPlanSummary(uploads = uploads, downloads = downloads, localTrash = localTrash, remoteTrash = remoteTrash, conflicts = conflicts),
-            pendingTrashIntent = pendingTrashIntent,
-            pendingTrashCount = pendingTrashCount
+            pendingTrashIntent = pendingTrashRequests.firstOrNull()?.pendingIntent,
+            pendingTrashCount = pendingTrashRequests.sumOf { it.count },
+            pendingTrashRequests = pendingTrashRequests
         )
     }
 
@@ -906,25 +4125,135 @@ class SyncRepository(
     private fun relativeRemotePath(rule: SyncRule, remotePath: String): String =
         SyncPathRules.relativeRemotePath(rule.remotePath, remotePath)
 
-    private suspend fun remoteFilesForRule(rule: SyncRule, client: RemoteFileClient): Result<List<RemoteFileEntry>> =
-        remoteFilesRecursive(client, rule.remotePath)
+    private fun hasPersistedLocalTreePermission(treeUri: String?): Boolean {
+        if (treeUri.isNullOrBlank()) return false
+        return context.contentResolver.persistedUriPermissions.any { permission ->
+            permission.uri.toString() == treeUri &&
+                permission.isReadPermission &&
+                permission.isWritePermission
+        }
+    }
 
-    private suspend fun remoteFilesRecursive(client: RemoteFileClient, path: String): Result<List<RemoteFileEntry>> {
-        val children = client.listFiles(path)
-        if (children.isFailure) return Result.failure(children.exceptionOrNull() ?: IllegalStateException("远程目录扫描失败：$path"))
-        val files = mutableListOf<RemoteFileEntry>()
-        children.getOrDefault(emptyList()).forEach { entry ->
-            if (entry.isDirectory) {
-                if (entry.name != ".slidebox_trash") {
-                    val nested = remoteFilesRecursive(client, entry.path)
-                    if (nested.isFailure) return Result.failure(nested.exceptionOrNull() ?: IllegalStateException("远程目录扫描失败：${entry.path}"))
-                    files += nested.getOrDefault(emptyList())
+    private fun planUpload(rule: SyncRule, localInfo: LocalPreviewEntry, remotePath: String): SyncOperation =
+        SyncOperation(
+            type = SyncOperationType.UPLOAD_LOCAL_TO_REMOTE,
+            riskType = SyncRiskType.COPY,
+            ruleId = rule.id,
+            accountId = rule.accountId,
+            accountName = accountDisplayName(rule.accountId),
+            targetId = rule.targetId,
+            targetName = rule.targetName,
+            sourcePath = localInfo.key,
+            destinationPath = remotePath,
+            displayName = localInfo.displayName,
+            size = localInfo.size,
+            sourceModifiedAt = localInfo.modifiedAt
+        )
+
+    private fun planDownload(rule: SyncRule, remote: RemoteFileEntry, localKey: String): SyncOperation =
+        SyncOperation(
+            type = SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL,
+            riskType = SyncRiskType.COPY,
+            ruleId = rule.id,
+            accountId = rule.accountId,
+            accountName = accountDisplayName(rule.accountId),
+            targetId = rule.targetId,
+            targetName = rule.targetName,
+            sourcePath = remote.path,
+            destinationPath = localKey.ifBlank { remote.name },
+            displayName = remote.name,
+            size = remote.size,
+            sourceModifiedAt = remote.modifiedAt
+        )
+
+    private fun planLocalTrash(
+        rule: SyncRule,
+        localKey: String,
+        displayName: String,
+        size: Long,
+        sourceModifiedAt: Long? = null,
+        prerequisites: Set<String> = emptySet()
+    ): SyncOperation = SyncOperation(
+        type = SyncOperationType.TRASH_LOCAL,
+        riskType = SyncRiskType.SOURCE_TRASH,
+        ruleId = rule.id,
+        accountId = rule.accountId,
+        accountName = accountDisplayName(rule.accountId),
+        targetId = rule.targetId,
+        targetName = rule.targetName,
+        sourcePath = localKey,
+        destinationPath = null,
+        displayName = displayName,
+        size = size,
+        sourceModifiedAt = sourceModifiedAt,
+        prerequisiteOperationIds = prerequisites
+    )
+
+    private fun planRemoteTrash(
+        rule: SyncRule,
+        remote: RemoteFileEntry,
+        prerequisites: Set<String> = emptySet()
+    ): SyncOperation = SyncOperation(
+        type = SyncOperationType.TRASH_REMOTE,
+        riskType = SyncRiskType.SOURCE_TRASH,
+        ruleId = rule.id,
+        accountId = rule.accountId,
+        accountName = accountDisplayName(rule.accountId),
+        targetId = rule.targetId,
+        targetName = rule.targetName,
+        sourcePath = remote.path,
+        destinationPath = null,
+        displayName = remote.name,
+        size = remote.size,
+        sourceModifiedAt = remote.modifiedAt,
+        prerequisiteOperationIds = prerequisites
+    )
+
+    private fun planConflict(rule: SyncRule, key: String): SyncOperation = SyncOperation(
+        type = SyncOperationType.CONFLICT_COPY,
+        riskType = SyncRiskType.CONFLICT,
+        ruleId = rule.id,
+        accountId = rule.accountId,
+        accountName = accountDisplayName(rule.accountId),
+        targetId = rule.targetId,
+        targetName = rule.targetName,
+        sourcePath = key,
+        destinationPath = null,
+        displayName = key.substringAfterLast('/'),
+        size = 0L
+    )
+
+    private fun planSnapshot(rule: SyncRule): SyncOperation = SyncOperation(
+        type = SyncOperationType.WRITE_SNAPSHOT,
+        riskType = SyncRiskType.SNAPSHOT,
+        ruleId = rule.id,
+        accountId = rule.accountId,
+        accountName = accountDisplayName(rule.accountId),
+        targetId = rule.targetId,
+        targetName = rule.targetName,
+        sourcePath = null,
+        destinationPath = null,
+        displayName = "同步快照：${rule.targetName}",
+        size = 0L
+    )
+
+    private suspend fun remoteFilesForRule(rule: SyncRule, client: RemoteFileClient): Result<List<RemoteFileEntry>> =
+        remoteFileCache.getOrLoad(rule.accountId, rule.remotePath) {
+            SyncRemoteFileScanner.listFiles(client, rule.remotePath) { progress ->
+                if (progress.discoveredFiles == 0 || progress.discoveredFiles % 16 == 0) {
+                    val current = _syncProgress.value
+                    updateRuleProgress(
+                        phase = SyncProgressPhase.PLANNING,
+                        rule = rule,
+                        completedOps = current?.completedOps ?: 0,
+                        currentFileName = "扫描远程目录：${progress.discoveredFiles} 个文件 · ${progress.currentPath}"
+                    )
                 }
-            } else {
-                files += entry
             }
         }
-        return Result.success(files)
+
+    private suspend fun verifyRemoteFile(client: RemoteFileClient, remotePath: String, expectedSize: Long): Boolean {
+        return SyncTransferVerifier.remoteFileMatches(client, remotePath, expectedSize)
     }
 
     private fun localEntryHash(localClient: LocalTreeFileClient, entry: LocalTreeFileEntry): String? = runCatching {
@@ -934,6 +4263,209 @@ class SyncRepository(
     private fun photoHash(photo: com.local.slidebox.data.model.PhotoItem): String? = runCatching {
         context.contentResolver.openInputStream(photo.uri)?.use { input -> SyncContentHasher.sha256(input) }
     }.getOrNull()
+
+    private fun verifyLocalTreeFile(localClient: LocalTreeFileClient, relativePath: String, expectedSize: Long): Boolean =
+        localClient.scanFiles().fold(
+            onSuccess = { files -> SyncLocalTransferVerifier.localTreeFileMatches(files, relativePath, expectedSize) },
+            onFailure = { false }
+        )
+
+    private suspend fun verifyRetryLocalTarget(rule: SyncRule, requirement: SyncRetryVerification): Boolean {
+        val destinationPath = requirement.destinationPath?.trim('/').orEmpty()
+        if (destinationPath.isBlank()) return false
+        return when (rule.targetType) {
+            SyncTargetType.ALBUM -> {
+                val albumId = rule.albumId ?: return false
+                val displayName = destinationPath.substringAfterLast('/').ifBlank { destinationPath }
+                mediaRepository.scanAlbumForSync(albumId)
+                    .getOrThrow()
+                    .any { photo -> SyncLocalTransferVerifier.albumPhotoMatches(photo, displayName, requirement.size) }
+            }
+            SyncTargetType.LOCAL_DIRECTORY -> {
+                val treeUri = rule.localTreeUri ?: return false
+                verifyLocalTreeFile(LocalTreeFileClient(context, treeUri), destinationPath, requirement.size)
+            }
+        }
+    }
+
+    private suspend fun commitCurrentSnapshot(
+        rule: SyncRule,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        errors: MutableList<String>
+    ): Boolean {
+        updateRuleProgress(SyncProgressPhase.WRITING_SNAPSHOT, rule, _syncProgress.value?.completedOps ?: 0, "写入同步快照")
+        fun failSnapshotScan(detail: String): Boolean {
+            val message = formatRuleError(rule, detail)
+            errors += message
+            recordOperationResult(
+                plan,
+                operationResults,
+                rule,
+                SyncOperationType.WRITE_SNAPSHOT,
+                null,
+                null,
+                SyncOperationStatus.FAILED,
+                message
+            )
+            return false
+        }
+        val states = when (rule.targetType) {
+            SyncTargetType.ALBUM -> {
+                val albumId = rule.albumId
+                    ?: return failSnapshotScan("相册标识不存在，已保留旧同步快照")
+                val photos = mediaRepository.scanAlbumForSync(albumId).getOrElse { error ->
+                    return failSnapshotScan(error.message ?: "相册扫描失败，已保留旧同步快照")
+                }
+                photos.map { photo ->
+                    syncState(
+                        ruleId = rule.id,
+                        localKey = photo.displayName,
+                        remotePath = childRemotePath(rule.remotePath, photo.displayName),
+                        displayName = photo.displayName,
+                        size = photo.size,
+                        modifiedAt = photo.dateModified,
+                        contentHash = photoHash(photo)
+                    )
+                }
+            }
+            SyncTargetType.LOCAL_DIRECTORY -> {
+                val treeUri = rule.localTreeUri
+                    ?: return failSnapshotScan("本地目录授权不存在，已保留旧同步快照")
+                val localClient = LocalTreeFileClient(context, treeUri)
+                val files = localClient.scanFiles().getOrElse { error ->
+                    return failSnapshotScan(error.message ?: "本地目录扫描失败，已保留旧同步快照")
+                }
+                files.map { local ->
+                    syncState(
+                        ruleId = rule.id,
+                        localKey = local.relativePath,
+                        remotePath = childRemotePath(rule.remotePath, local.relativePath),
+                        displayName = local.name,
+                        size = local.size,
+                        modifiedAt = local.modifiedAt,
+                        contentHash = localEntryHash(localClient, local)
+                    )
+                }
+            }
+        }
+        return commitPreparedSnapshot(rule, states, plan, operationResults, errors)
+    }
+
+    private suspend fun commitBackupSnapshot(
+        rule: SyncRule,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        errors: MutableList<String>
+    ): Boolean {
+        if (!rule.mode.isBackupMode()) return false
+        updateRuleProgress(
+            SyncProgressPhase.WRITING_SNAPSHOT,
+            rule,
+            _syncProgress.value?.completedOps ?: 0,
+            "写入备份快照"
+        )
+        val successfulCopies = operationResults
+            .filter { result ->
+                result.status == SyncOperationStatus.SUCCESS &&
+                    result.operation.ruleId == rule.id &&
+                    result.operation.type in setOf(
+                        SyncOperationType.UPLOAD_LOCAL_TO_REMOTE,
+                        SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL
+                    )
+            }
+            .map { it.operation }
+        return runCatching {
+            val existing = fileStateDao.getStatesForRule(rule.id).toMutableList()
+            successfulCopies.forEach { operation ->
+                when (rule.mode) {
+                    SyncMode.PHONE_TO_REMOTE_BACKUP ->
+                        existing.removeAll { state -> state.localKey == operation.sourcePath }
+                    SyncMode.REMOTE_TO_PHONE_BACKUP ->
+                        existing.removeAll { state ->
+                            normalizeRemotePath(state.remotePath) == normalizeRemotePath(operation.sourcePath.orEmpty())
+                        }
+                    else -> Unit
+                }
+                val localKey = when (rule.mode) {
+                    SyncMode.PHONE_TO_REMOTE_BACKUP -> operation.sourcePath
+                    SyncMode.REMOTE_TO_PHONE_BACKUP -> operation.destinationPath
+                    else -> null
+                }
+                val remotePath = when (rule.mode) {
+                    SyncMode.PHONE_TO_REMOTE_BACKUP -> operation.destinationPath
+                    SyncMode.REMOTE_TO_PHONE_BACKUP -> operation.sourcePath
+                    else -> null
+                } ?: error("备份快照缺少远程路径：${operation.displayName}")
+                existing += syncState(
+                    ruleId = rule.id,
+                    localKey = localKey,
+                    remotePath = remotePath,
+                    displayName = operation.displayName,
+                    size = operation.size,
+                    modifiedAt = operation.sourceModifiedAt ?: 0L
+                )
+            }
+            val states = when (rule.mode) {
+                SyncMode.PHONE_TO_REMOTE_BACKUP -> existing.distinctBy { it.localKey ?: it.remotePath }
+                SyncMode.REMOTE_TO_PHONE_BACKUP -> existing.distinctBy { normalizeRemotePath(it.remotePath) }
+                else -> existing
+            }
+            fileStateDao.replaceForRule(rule.id, states)
+        }.fold(
+            onSuccess = {
+                recordOperationResult(
+                    plan,
+                    operationResults,
+                    rule,
+                    SyncOperationType.WRITE_SNAPSHOT,
+                    null,
+                    null,
+                    SyncOperationStatus.SUCCESS
+                )
+                true
+            },
+            onFailure = { error ->
+                val message = "写入备份快照失败：${error.message ?: error::class.java.simpleName}"
+                errors += message
+                recordOperationResult(
+                    plan,
+                    operationResults,
+                    rule,
+                    SyncOperationType.WRITE_SNAPSHOT,
+                    null,
+                    null,
+                    SyncOperationStatus.FAILED,
+                    message
+                )
+                false
+            }
+        )
+    }
+
+    private suspend fun commitPreparedSnapshot(
+        rule: SyncRule,
+        states: List<SyncFileStateEntity>,
+        plan: SyncExecutionPlan,
+        operationResults: MutableList<SyncOperationResult>,
+        errors: MutableList<String>
+    ): Boolean {
+        updateRuleProgress(SyncProgressPhase.WRITING_SNAPSHOT, rule, _syncProgress.value?.completedOps ?: 0, "写入同步快照")
+        return runCatching {
+            fileStateDao.replaceForRule(rule.id, states.distinctBy { it.localKey ?: it.remotePath })
+        }.fold(
+            onSuccess = {
+                recordOperationResult(plan, operationResults, rule, SyncOperationType.WRITE_SNAPSHOT, null, null, SyncOperationStatus.SUCCESS)
+                true
+            },
+            onFailure = { error ->
+                val message = "写入同步快照失败：${error.message ?: error::class.java.simpleName}"
+                errors += message
+                recordOperationResult(plan, operationResults, rule, SyncOperationType.WRITE_SNAPSHOT, null, null, SyncOperationStatus.FAILED, message)
+                false
+            }
+        )
+    }
 
     private fun syncState(ruleId: String, localKey: String?, remotePath: String, displayName: String, size: Long, modifiedAt: Long, contentHash: String? = null): SyncFileStateEntity = SyncFileStateEntity(
         id = UUID.randomUUID().toString(),
@@ -948,22 +4480,35 @@ class SyncRepository(
     )
 
 
-    private suspend fun localPreviewMap(rule: SyncRule): Map<String, LocalPreviewEntry> = when (rule.targetType) {
-        SyncTargetType.ALBUM -> rule.albumId?.let { albumId ->
-            mediaRepository.loadPhotos(albumId, limit = Int.MAX_VALUE).getOrDefault(emptyList()).associate { photo ->
-                photo.displayName to LocalPreviewEntry(photo.displayName, photo.size, photo.dateModified)
+    private suspend fun localPreviewMap(rule: SyncRule): Result<Map<String, LocalPreviewEntry>> = when (rule.targetType) {
+        SyncTargetType.ALBUM -> {
+            val albumId = rule.albumId
+                ?: return Result.failure(IllegalStateException("相册标识不存在：${rule.targetName}"))
+            mediaRepository.scanAlbumForSync(albumId).map { photos ->
+                photos.associate { photo ->
+                    photo.displayName to LocalPreviewEntry(
+                        photo.displayName,
+                        photo.displayName,
+                        photo.size,
+                        photo.dateModified
+                    )
+                }
             }
-        } ?: emptyMap()
-        SyncTargetType.LOCAL_DIRECTORY -> rule.localTreeUri?.let { treeUri ->
-            LocalTreeFileClient(context, treeUri).listFiles().associate { entry ->
-                entry.relativePath to LocalPreviewEntry(entry.relativePath, entry.size, entry.modifiedAt)
+        }
+        SyncTargetType.LOCAL_DIRECTORY -> {
+            val treeUri = rule.localTreeUri
+                ?: return Result.failure(IllegalStateException("本地目录授权不存在：${rule.targetName}"))
+            LocalTreeFileClient(context, treeUri).scanFiles().map { entries ->
+                entries.associate { entry ->
+                    entry.relativePath to LocalPreviewEntry(
+                        entry.relativePath,
+                        entry.name,
+                        entry.size,
+                        entry.modifiedAt
+                    )
+                }
             }
-        } ?: emptyMap()
-    }
-
-    private suspend fun localItemCount(rule: SyncRule): Int = when (rule.targetType) {
-        SyncTargetType.ALBUM -> rule.albumId?.let { mediaRepository.loadPhotos(it, limit = Int.MAX_VALUE).getOrDefault(emptyList()).size } ?: 0
-        SyncTargetType.LOCAL_DIRECTORY -> rule.localTreeUri?.let { LocalTreeFileClient(context, it).listFiles().size } ?: 0
+        }
     }
 
     fun albumTarget(album: AlbumItem): SyncTarget = album.toSyncTarget()
@@ -978,13 +4523,17 @@ class SyncRepository(
         createdAt = System.currentTimeMillis()
     )
 
-    private fun validateAccountDraft(draft: SyncAccountDraft): String? = when {
-        draft.name.isBlank() -> "账号名称不能为空"
-        draft.host.isBlank() -> "服务器地址不能为空"
-        draft.port <= 0 -> "端口不正确"
-        draft.username.isBlank() -> "用户名不能为空"
-        draft.protocol == SyncProtocol.SMB && draft.share.isNullOrBlank() -> "SMB 共享名不能为空"
-        else -> null
+    private fun validateAccountDraft(draft: SyncAccountDraft): String? {
+        val defaultRootError = SyncRuleRemotePathValidator.validateOptionalDefaultRoot(draft.defaultRemoteRoot)
+        return when {
+            draft.name.isBlank() -> "账号名称不能为空"
+            draft.host.isBlank() -> "服务器地址不能为空"
+            draft.port <= 0 -> "端口不正确"
+            draft.username.isBlank() -> "用户名不能为空"
+            draft.protocol == SyncProtocol.SMB && draft.share.isNullOrBlank() -> "SMB 共享名不能为空"
+            defaultRootError != null -> defaultRootError
+            else -> null
+        }
     }
 
     private fun SyncAccountDraft.toAccount(updatedAt: Long, createdAt: Long = updatedAt): SyncAccount = SyncAccount(
@@ -1015,14 +4564,28 @@ class SyncRepository(
 
 private data class LocalPreviewEntry(
     val key: String,
+    val displayName: String,
     val size: Long,
     val modifiedAt: Long
 )
 
+private data class MediaTrashBatchTracking(
+    val authorizationBatchId: String?,
+    val records: List<SyncTrashRecordEntity>
+) {
+    fun toPendingRequest(pendingIntent: android.app.PendingIntent): SyncPendingTrashRequest =
+        SyncPendingTrashRequest(
+            batchId = authorizationBatchId ?: UUID.randomUUID().toString(),
+            pendingIntent = pendingIntent,
+            operationIds = records.map { it.operationId }.toSet()
+        )
+}
+
 private data class SyncStepResult(
     val summary: SyncPlanSummary = SyncPlanSummary(),
     val pendingTrashIntent: android.app.PendingIntent? = null,
-    val pendingTrashCount: Int = 0
+    val pendingTrashCount: Int = 0,
+    val pendingTrashRequests: List<SyncPendingTrashRequest> = emptyList()
 )
 
 private data class PhoneMoveUploadResult(

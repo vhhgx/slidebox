@@ -7,6 +7,7 @@ import com.local.slidebox.data.MediaRepository
 import com.local.slidebox.data.SortHistoryRepository
 import com.local.slidebox.data.db.AppDatabase
 import com.local.slidebox.data.sync.SyncRepository
+import com.local.slidebox.data.sync.SyncTrashCleanupScheduler
 
 class PhotoSorterApp : Application() {
     lateinit var database: AppDatabase
@@ -27,7 +28,15 @@ class PhotoSorterApp : Application() {
     override fun onCreate() {
         super.onCreate()
         database = Room.databaseBuilder(this, AppDatabase::class.java, "photo_sorter.db")
-            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .addMigrations(
+                AppDatabase.MIGRATION_1_2,
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4,
+                AppDatabase.MIGRATION_4_5,
+                AppDatabase.MIGRATION_5_6,
+                AppDatabase.MIGRATION_6_7,
+                AppDatabase.MIGRATION_7_8
+            )
             .build()
         mediaRepository = MediaRepository(this)
         albumRepository = AlbumRepository(this)
@@ -39,7 +48,9 @@ class PhotoSorterApp : Application() {
             targetDao = database.syncTargetDao(),
             ruleDao = database.syncRuleDao(),
             fileStateDao = database.syncFileStateDao(),
-            logDao = database.syncLogDao()
+            logDao = database.syncLogDao(),
+            trashDao = database.syncTrashDao()
         )
+        SyncTrashCleanupScheduler.schedule(this)
     }
 }

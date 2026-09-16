@@ -1,5 +1,9 @@
 package com.local.slidebox.data.sync.remote
 
+import com.local.slidebox.data.sync.RemoteTrashPath
+import com.local.slidebox.data.sync.SyncTrashFileExpectation
+import com.local.slidebox.data.sync.TrashRestoreConflictPolicy
+import com.local.slidebox.data.sync.TrashRestoreStatus
 import java.io.InputStream
 
 interface RemoteFileClient {
@@ -8,9 +12,55 @@ interface RemoteFileClient {
     suspend fun upload(path: String, input: InputStream, size: Long): Result<Unit>
     suspend fun download(path: String): Result<InputStream>
     suspend fun ensureDirectory(path: String): Result<Unit>
+    suspend fun probeTrashDirectory(path: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("远程回收目录写入探针未实现：${normalizeRemotePath(path)}"))
     suspend fun moveToTrash(path: String): Result<Unit>
+    suspend fun moveToTrashTracked(path: String): Result<RemoteTrashMoveResult> {
+        remoteSyncFilePathSafetyFailure<RemoteTrashMoveResult>(path)?.let { return it }
+        return Result.failure(
+            UnsupportedOperationException("远程可追踪回收未实现：${normalizeRemotePath(path)}")
+        )
+    }
+    suspend fun restoreFromTrash(
+        trashPath: String,
+        destinationPath: String,
+        conflictPolicy: TrashRestoreConflictPolicy
+    ): Result<RemoteTrashRestoreResult> {
+        remoteTrashFilePathSafetyFailure<RemoteTrashRestoreResult>(trashPath)?.let { return it }
+        remoteSyncFilePathSafetyFailure<RemoteTrashRestoreResult>(destinationPath)?.let { return it }
+        return Result.failure(
+            UnsupportedOperationException("远程回收恢复未实现：${normalizeRemotePath(trashPath)}")
+        )
+    }
+    suspend fun purgeTrash(
+        path: String,
+        expectation: SyncTrashFileExpectation? = null
+    ): Result<Unit> {
+        remoteTrashFilePathSafetyFailure<Unit>(path)?.let { return it }
+        return Result.failure(
+            UnsupportedOperationException("远程回收永久清理未实现：${normalizeRemotePath(path)}")
+        )
+    }
     suspend fun delete(path: String): Result<Unit>
 }
+
+data class RemoteTrashMoveResult(
+    val originalPath: String,
+    val trashPath: String
+)
+
+data class RemoteTrashRestoreResult(
+    val trashPath: String,
+    val status: TrashRestoreStatus,
+    val restoredPath: String? = null,
+    val replacedTrashPath: String? = null
+)
+
+data class RemoteTrashRestoreTarget(
+    val status: TrashRestoreStatus,
+    val path: String?,
+    val replaceExisting: Boolean = false
+)
 
 data class RemoteFileEntry(
     val path: String,
@@ -25,11 +75,75 @@ fun normalizeRemotePath(path: String): String = path
     .replace(Regex("/+"), "/")
     .trim()
     .ifBlank { "/" }
+    .let { normalized -> if (normalized.startsWith("/")) normalized else "/$normalized" }
+
+fun hasUnsafeRemotePathSegments(path: String): Boolean =
+    normalizeRemotePath(path)
+        .split('/')
+        .filter { it.isNotBlank() }
+        .any { it == "." || it == ".." }
+
+fun remotePathSafetyError(path: String): String? =
+    if (hasUnsafeRemotePathSegments(path)) {
+        "远程路径不能包含 . 或 .. 相对路径段：${normalizeRemotePath(path)}"
+    } else {
+        null
+    }
+
+fun requireSafeRemotePath(path: String) {
+    remotePathSafetyError(path)?.let { error(it) }
+}
+
+fun <T> remotePathSafetyFailure(path: String): Result<T>? =
+    remotePathSafetyError(path)?.let { Result.failure(IllegalArgumentException(it)) }
+
+fun remoteFilePathSafetyError(path: String): String? {
+    remotePathSafetyError(path)?.let { return it }
+    val normalized = normalizeRemotePath(path)
+    val fileName = normalized.substringAfterLast('/')
+    return if (normalized == "/" || fileName.isBlank()) {
+        "远程文件路径不能为空：$normalized"
+    } else {
+        null
+    }
+}
+
+fun requireSafeRemoteFilePath(path: String) {
+    remoteFilePathSafetyError(path)?.let { error(it) }
+}
+
+fun <T> remoteFilePathSafetyFailure(path: String): Result<T>? =
+    remoteFilePathSafetyError(path)?.let { Result.failure(IllegalArgumentException(it)) }
+
+fun remoteSyncFilePathSafetyError(path: String): String? {
+    remoteFilePathSafetyError(path)?.let { return it }
+    return if (RemoteTrashPath.isTrashPath(path)) {
+        "远程文件路径不能位于 .slidebox_trash 回收目录：${normalizeRemotePath(path)}"
+    } else {
+        null
+    }
+}
+
+fun <T> remoteSyncFilePathSafetyFailure(path: String): Result<T>? =
+    remoteSyncFilePathSafetyError(path)?.let { Result.failure(IllegalArgumentException(it)) }
+
+fun remoteTrashFilePathSafetyError(path: String): String? {
+    remoteFilePathSafetyError(path)?.let { return it }
+    return if (!RemoteTrashPath.isTrashFilePath(path)) {
+        "远程回收文件路径必须位于 .slidebox_trash 回收目录：${normalizeRemotePath(path)}"
+    } else {
+        null
+    }
+}
+
+fun <T> remoteTrashFilePathSafetyFailure(path: String): Result<T>? =
+    remoteTrashFilePathSafetyError(path)?.let { Result.failure(IllegalArgumentException(it)) }
 
 fun childRemotePath(parent: String, child: String): String {
     val base = normalizeRemotePath(parent).trimEnd('/')
-    val safeChild = child.trim('/').replace('\\', '/')
-    return if (base.isBlank()) "/$safeChild" else "$base/$safeChild"
+    val normalizedChild = child.replace('\\', '/').trim('/')
+    val combined = if (base.isBlank()) "/$normalizedChild" else "$base/$normalizedChild"
+    return normalizeRemotePath(combined)
 }
 
 fun uniqueRemotePath(basePath: String, exists: (String) -> Boolean): String {
@@ -49,5 +163,34 @@ fun uniqueRemotePath(basePath: String, exists: (String) -> Boolean): String {
         val candidate = if (parent.isBlank()) "/$candidateName" else "$parent/$candidateName"
         if (!exists(candidate)) return candidate
         index++
+    }
+}
+
+fun planRemoteTrashRestoreTarget(
+    destinationPath: String,
+    conflictPolicy: TrashRestoreConflictPolicy,
+    exists: (String) -> Boolean
+): RemoteTrashRestoreTarget {
+    val normalized = normalizeRemotePath(destinationPath)
+    if (!exists(normalized)) {
+        return RemoteTrashRestoreTarget(
+            status = TrashRestoreStatus.RESTORED,
+            path = normalized
+        )
+    }
+    return when (conflictPolicy) {
+        TrashRestoreConflictPolicy.KEEP_BOTH -> RemoteTrashRestoreTarget(
+            status = TrashRestoreStatus.RESTORED,
+            path = uniqueRemotePath(normalized, exists)
+        )
+        TrashRestoreConflictPolicy.REPLACE -> RemoteTrashRestoreTarget(
+            status = TrashRestoreStatus.RESTORED,
+            path = normalized,
+            replaceExisting = true
+        )
+        TrashRestoreConflictPolicy.SKIP -> RemoteTrashRestoreTarget(
+            status = TrashRestoreStatus.SKIPPED,
+            path = null
+        )
     }
 }
