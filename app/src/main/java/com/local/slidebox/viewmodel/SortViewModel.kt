@@ -38,6 +38,8 @@ data class SortUiState(
     val isLoading: Boolean = false,
     val isApplying: Boolean = false,
     val sourceType: PhotoSourceType = PhotoSourceType.RECENT,
+    val selectedAlbumId: String? = null,
+    val sourceAlbums: List<AlbumItem> = emptyList(),
     val photos: List<PhotoItem> = emptyList(),
     val currentIndex: Int = 0,
     val targetAlbums: List<AlbumItem> = emptyList(),
@@ -69,10 +71,18 @@ class SortViewModel(
     private val mediaRepository: MediaRepository,
     private val albumRepository: AlbumRepository,
     private val sortHistoryRepository: SortHistoryRepository,
-    private val sourceType: PhotoSourceType,
-    private val albumId: String?
+    initialSourceType: PhotoSourceType,
+    initialAlbumId: String?
 ) : ViewModel() {
-    private val _uiState = MutableStateFlow(SortUiState(sourceType = sourceType))
+    private var activeSourceType: PhotoSourceType = initialSourceType
+    private var activeAlbumId: String? = initialAlbumId
+
+    private val _uiState = MutableStateFlow(
+        SortUiState(
+            sourceType = initialSourceType,
+            selectedAlbumId = initialAlbumId
+        )
+    )
     val uiState: StateFlow<SortUiState> = _uiState.asStateFlow()
 
     private val executionQueue = ArrayDeque<QueuedSortAction>()
@@ -89,15 +99,33 @@ class SortViewModel(
         load()
     }
 
+    fun selectSource(sourceType: PhotoSourceType, albumId: String? = null) {
+        val normalizedAlbumId = if (sourceType == PhotoSourceType.ALBUM) albumId else null
+        if (activeSourceType == sourceType && activeAlbumId == normalizedAlbumId) return
+        activeSourceType = sourceType
+        activeAlbumId = normalizedAlbumId
+        _uiState.update {
+            it.copy(
+                sourceType = sourceType,
+                selectedAlbumId = normalizedAlbumId
+            )
+        }
+        load()
+    }
+
     fun load() {
         executionQueue.clear()
         pendingPermissionAction = null
         pendingPermissionActions = emptyList()
+        val currentSourceType = activeSourceType
+        val currentAlbumId = activeAlbumId
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isLoading = true,
                     isApplying = false,
+                    sourceType = currentSourceType,
+                    selectedAlbumId = currentAlbumId,
                     error = null,
                     message = null,
                     pendingPermissionRequest = null,
@@ -109,19 +137,24 @@ class SortViewModel(
             }
             val savedTargets = albumRepository.targetAlbums.first()
             val mediaAlbums = mediaRepository.loadAlbums().getOrDefault(emptyList())
-            _uiState.update { it.copy(targetAlbums = mergeAlbums(mediaAlbums, savedTargets).filter { album -> album.relativePath.startsWith("Pictures/") }) }
+            _uiState.update {
+                it.copy(
+                    sourceAlbums = mediaAlbums,
+                    targetAlbums = mergeAlbums(mediaAlbums, savedTargets).filter { album -> album.relativePath.startsWith("Pictures/") }
+                )
+            }
 
-            val photosResult = when (sourceType) {
+            val photosResult = when (currentSourceType) {
                 PhotoSourceType.RECENT -> mediaRepository.loadRecentPhotos()
                 PhotoSourceType.ALL -> mediaRepository.loadAllPhotos()
                 PhotoSourceType.UNCATEGORIZED -> mediaRepository.loadUncategorizedPhotos(savedTargets.map { it.relativePath }.toSet())
-                PhotoSourceType.ALBUM -> mediaRepository.loadPhotos(albumId.orEmpty())
+                PhotoSourceType.ALBUM -> mediaRepository.loadPhotos(currentAlbumId.orEmpty())
             }
             val photos = photosResult.getOrElse { error ->
                 _uiState.update { it.copy(isLoading = false, error = error.message ?: "读取照片失败") }
                 return@launch
             }
-            val total = when (sourceType) {
+            val total = when (currentSourceType) {
                 PhotoSourceType.ALL -> mediaRepository.countAllPhotos().getOrDefault(photos.size)
                 PhotoSourceType.RECENT -> mediaRepository.countRecentPhotos().getOrDefault(photos.size)
                 PhotoSourceType.UNCATEGORIZED -> mediaRepository.countUncategorizedPhotos(savedTargets.map { it.relativePath }.toSet()).getOrDefault(photos.size)
@@ -197,7 +230,14 @@ class SortViewModel(
 
     fun keepQueuedDeletes(photoIds: Set<Long>) {
         if (photoIds.isEmpty()) return
-        _uiState.update { it.copy(message = null, error = null) }
+        _uiState.update { state ->
+            val kept = state.queuedDeleteActions.count { it.photo.id in photoIds }
+            if (kept == 0) return@update state
+            state.copy(
+                message = "已将 $kept 张照片标记为删除，点击“完成”后生效",
+                error = null
+            )
+        }
     }
 
     fun discardPendingActions() {

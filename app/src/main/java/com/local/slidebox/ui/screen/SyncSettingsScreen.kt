@@ -8,20 +8,39 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
@@ -31,15 +50,27 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Remove
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SyncProblem
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -52,15 +83,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -69,12 +102,35 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.local.slidebox.ui.component.LightSystemBarsEffect
+import com.local.slidebox.ui.component.LinearColors
+import com.local.slidebox.ui.component.LinearIconButton
+import com.local.slidebox.ui.component.SyncAccountChooserBottomSheet
+import com.local.slidebox.ui.component.SyncTargetDetailScreen
+import com.local.slidebox.ui.component.linearGridBackground
 import com.local.slidebox.data.db.SyncLogDetailEntity
 import com.local.slidebox.data.db.SyncLogEntity
 import com.local.slidebox.data.db.SyncTrashRecordEntity
@@ -155,10 +211,12 @@ fun SyncSettingsScreen(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
+    LightSystemBarsEffect()
     var editingAccount by remember { mutableStateOf<SyncAccount?>(null) }
     var isAccountDialogOpen by remember { mutableStateOf(false) }
     var deletingAccount by remember { mutableStateOf<SyncAccount?>(null) }
     var isTrashCenterOpen by remember { mutableStateOf(false) }
+    var detailTargetId by remember { mutableStateOf<String?>(null) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -250,11 +308,19 @@ fun SyncSettingsScreen(
     }
 
     state.selectedSyncTarget?.takeIf { state.syncPreview == null && !state.isSyncing }?.let { target ->
-        SyncChooserDialog(
-            target = target,
+        SyncAccountChooserBottomSheet(
+            title = "同步 ${target.name}",
+            subtitle = "选择用于同步此目录的远程服务器",
             accounts = state.syncAccounts,
-            onDismiss = onDismissSyncChooser,
-            onPreview = onPreviewSyncTarget
+            showAllAccountsOption = state.syncAccounts.size > 1,
+            onSelectAll = { onPreviewSyncTarget(null) },
+            onSelectAccount = { account -> onPreviewSyncTarget(account.id) },
+            onAddNewAccount = {
+                onDismissSyncChooser()
+                editingAccount = null
+                isAccountDialogOpen = true
+            },
+            onDismiss = onDismissSyncChooser
         )
     }
 
@@ -373,191 +439,278 @@ fun SyncSettingsScreen(
         )
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("同步设置") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onRefreshAlbums) {
-                        Icon(Icons.Default.Refresh, contentDescription = "刷新相册")
-                    }
-                }
-            )
-        },
-        snackbarHost = { SnackbarHost(snackbarHostState) }
-    ) { padding ->
-        if (state.isLoading) {
-            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+    val detailTarget = detailTargetId?.let { id -> state.targets.firstOrNull { it.id == id } }
+    if (detailTarget != null) {
+        SyncTargetDetailScreen(
+            target = detailTarget,
+            accounts = state.accounts,
+            rules = state.rules.filter { it.targetId == detailTarget.id },
+            recentLogs = state.recentLogs.filter { it.targetId == detailTarget.id },
+            backgroundSyncEnabled = state.backgroundTwoWaySyncEnabled,
+            onBack = { detailTargetId = null },
+            onSaveRule = onSaveRule,
+            onSetRulesEnabled = onSetRulesEnabled,
+            onDeleteRule = onDeleteRule,
+            onOpenSyncChooser = onOpenSyncChooser,
+            onAddAccount = {
+                editingAccount = null
+                isAccountDialogOpen = true
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                item {
-                    SyncOverviewCard(
-                        state = state,
-                        onSetBackgroundTwoWaySyncEnabled = onBackgroundSyncChange,
-                        onSetSyncScheduleSettings = onSetSyncScheduleSettings
-                    )
-                }
-                item {
-                    SyncSafetySettingsCard(
-                        settings = state.syncSafetySettings,
-                        onChange = onSetSyncSafetySettings,
-                        activeTrashCount = state.trashRecords.count { it.isActiveTrash() },
-                        onOpenTrashCenter = { isTrashCenterOpen = true },
-                        onReviewAllTwoWayRules = onReviewAllTwoWayRules
-                    )
-                }
-                state.pendingAuthorizationLog?.let { log ->
-                    item {
-                        PendingAuthorizationCard(
-                            count = log.pendingAuthorization,
-                            onResume = { onResumePendingAuthorization(log) }
-                        )
-                    }
-                }
-                if (state.isSyncing) {
-                    item {
-                        SyncStatusCard(
-                            text = state.syncStatusText ?: "正在同步",
-                            progress = state.syncProgress,
-                            canCancel = state.syncProgress?.canCancel == true,
-                            onCancel = onCancelSync
-                        )
-                    }
-                }
-                item {
-                    SectionHeader(
-                        title = "账号",
-                        detail = "${state.accounts.size} 个远程账号",
-                        action = {
-                            Button(onClick = {
-                                editingAccount = null
-                                isAccountDialogOpen = true
-                            }) {
-                                Icon(Icons.Default.Add, contentDescription = null)
-                                Text("新增", modifier = Modifier.padding(start = 6.dp))
+        )
+        return
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .linearGridBackground()
+    ) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            topBar = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(LinearColors.HeaderBg)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            LinearIconButton(
+                                onClick = onBack,
+                                contentColor = LinearColors.TextMain
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = "返回",
+                                    modifier = Modifier.size(17.dp)
+                                )
                             }
+                            Text(
+                                text = "同步设置",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = (-0.3).sp,
+                                color = LinearColors.TextMain
+                            )
                         }
-                    )
-                }
-                if (state.accounts.isEmpty()) {
-                    item {
-                        EmptyActionCard(
-                            title = "还没有同步账号",
-                            text = "添加 SMB 或 FTP 账号，连接测试成功后才能保存。",
-                            actionText = "添加账号",
-                            onClick = {
-                                editingAccount = null
-                                isAccountDialogOpen = true
-                            }
-                        )
-                    }
-                } else {
-                    items(state.accounts, key = { it.id }) { account ->
-                        AccountCard(
-                            account = account,
-                            rules = state.rules.filter { it.accountId == account.id },
-                            onEditAccount = {
-                                editingAccount = account
-                                isAccountDialogOpen = true
-                            },
-                            onDeleteAccount = { deletingAccount = account }
-                        )
-                    }
-                }
-                item {
-                    SectionHeader(
-                        title = "同步对象",
-                        detail = "${state.targets.size} 个相册或目录",
-                        action = {
-                            OutlinedButton(onClick = { directoryLauncher.launch(null) }) {
-                                Icon(Icons.Default.Folder, contentDescription = null)
-                                Text("添加目录", modifier = Modifier.padding(start = 6.dp))
-                            }
-                        }
-                    )
-                }
-                if (state.accounts.isEmpty()) {
-                    item {
-                        EmptyActionCard(
-                            title = "先添加账号",
-                            text = "账号准备好后，再给每个相册或本地目录配置远程路径和同步模式。",
-                            actionText = "添加账号",
-                            onClick = {
-                                editingAccount = null
-                                isAccountDialogOpen = true
-                            }
-                        )
-                    }
-                } else {
-                    val albumTargets = state.targets.filter { it.type == SyncTargetType.ALBUM }
-                    val directoryTargets = state.targets.filter { it.type == SyncTargetType.LOCAL_DIRECTORY }
-                    if (albumTargets.isNotEmpty()) {
-                        item { GroupLabel("手机相册") }
-                        items(albumTargets, key = { it.id }) { target ->
-                            SyncTargetRulesCard(
-                                target = target,
-                                accounts = state.accounts,
-                                rules = state.rules.filter { it.targetId == target.id },
-                                recentLogs = state.recentLogs.filter { it.targetId == target.id },
-                                onSaveRule = onSaveRule,
-                                onSetRulesEnabled = onSetRulesEnabled,
-                                onDeleteRule = onDeleteRule,
-                                onOpenSyncChooser = onOpenSyncChooser
+                        LinearIconButton(onClick = onRefreshAlbums) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "刷新相册",
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
-                    item { GroupLabel("本地目录") }
-                    if (directoryTargets.isEmpty()) {
+                    HorizontalDivider(thickness = 1.dp, color = LinearColors.CardBorder)
+                }
+            },
+            snackbarHost = { SnackbarHost(snackbarHostState) }
+        ) { padding ->
+            if (state.isLoading) {
+                Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = LinearColors.Accent)
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .navigationBarsPadding(),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    item {
+                        SyncOverviewCard(
+                            state = state,
+                            onSetBackgroundTwoWaySyncEnabled = onBackgroundSyncChange,
+                            onSetSyncScheduleSettings = onSetSyncScheduleSettings
+                        )
+                    }
+                    item {
+                        SyncSafetySettingsCard(
+                            settings = state.syncSafetySettings,
+                            onChange = onSetSyncSafetySettings,
+                            activeTrashCount = state.trashRecords.count { it.isActiveTrash() },
+                            onOpenTrashCenter = { isTrashCenterOpen = true },
+                            onReviewAllTwoWayRules = onReviewAllTwoWayRules
+                        )
+                    }
+                    state.pendingAuthorizationLog?.let { log ->
+                        item {
+                            PendingAuthorizationCard(
+                                count = log.pendingAuthorization,
+                                onResume = { onResumePendingAuthorization(log) }
+                            )
+                        }
+                    }
+                    if (state.isSyncing) {
+                        item {
+                            SyncStatusCard(
+                                text = state.syncStatusText ?: "正在同步",
+                                progress = state.syncProgress,
+                                canCancel = state.syncProgress?.canCancel == true,
+                                onCancel = onCancelSync
+                            )
+                        }
+                    }
+                    item {
+                        SectionHeader(
+                            title = "账号",
+                            detail = "${state.accounts.size} 个远程账号",
+                            action = {
+                                LinearDarkPrimarySmallButton(
+                                    label = "新增",
+                                    icon = Icons.Rounded.Add,
+                                    onClick = {
+                                        editingAccount = null
+                                        isAccountDialogOpen = true
+                                    }
+                                )
+                            }
+                        )
+                    }
+                    if (state.accounts.isEmpty()) {
                         item {
                             EmptyActionCard(
-                                title = "还没有本地目录",
-                                text = "选择一个本地文件夹后，可以像相册一样配置远程路径。",
-                                actionText = "添加本地目录",
-                                onClick = { directoryLauncher.launch(null) }
+                                title = "还没有同步账号",
+                                text = "添加 SMB 或 FTP 账号，连接测试成功后才能保存。",
+                                actionText = "添加账号",
+                                onClick = {
+                                    editingAccount = null
+                                    isAccountDialogOpen = true
+                                }
                             )
                         }
                     } else {
-                        items(directoryTargets, key = { it.id }) { target ->
-                            SyncTargetRulesCard(
-                                target = target,
-                                accounts = state.accounts,
-                                rules = state.rules.filter { it.targetId == target.id },
-                                recentLogs = state.recentLogs.filter { it.targetId == target.id },
-                                onSaveRule = onSaveRule,
-                                onSetRulesEnabled = onSetRulesEnabled,
-                                onDeleteRule = onDeleteRule,
-                                onOpenSyncChooser = onOpenSyncChooser
+                        items(state.accounts, key = { it.id }) { account ->
+                            AccountCard(
+                                account = account,
+                                rules = state.rules.filter { it.accountId == account.id },
+                                onEditAccount = {
+                                    editingAccount = account
+                                    isAccountDialogOpen = true
+                                },
+                                onDeleteAccount = { deletingAccount = account }
                             )
                         }
                     }
-                }
-                item { SectionHeader(title = "最近记录", detail = "${state.recentLogs.size.coerceAtMost(50)} 条", action = null) }
-                if (state.recentLogs.isEmpty()) {
                     item {
-                        EmptyActionCard(
-                            title = "还没有同步记录",
-                            text = "完成一次同步后，这里会显示状态、时间和传输统计。",
-                            actionText = null,
-                            onClick = {}
+                        SectionHeader(
+                            title = "同步对象",
+                            detail = "${state.targets.size} 个相册或目录",
+                            action = {
+                                LinearWhiteSmallButton(
+                                    label = "添加目录",
+                                    icon = Icons.Rounded.Folder,
+                                    iconTint = LinearColors.Accent,
+                                    onClick = { directoryLauncher.launch(null) }
+                                )
+                            }
                         )
                     }
-                } else {
-                    items(state.recentLogs, key = { it.id }) { log ->
-                        SyncLogCard(
-                            log = log,
-                            onOpenDetails = { onOpenSyncLogDetails(log) }
+                    if (state.accounts.isEmpty()) {
+                        item {
+                            EmptyActionCard(
+                                title = "先添加账号",
+                                text = "账号准备好后，再给每个相册或本地目录配置远程路径和同步模式。",
+                                actionText = "添加账号",
+                                onClick = {
+                                    editingAccount = null
+                                    isAccountDialogOpen = true
+                                }
+                            )
+                        }
+                    } else {
+                        val albumTargets = state.targets.filter { it.type == SyncTargetType.ALBUM }
+                        val directoryTargets = state.targets.filter { it.type == SyncTargetType.LOCAL_DIRECTORY }
+                        if (albumTargets.isNotEmpty()) {
+                            item { GroupLabel("手机相册") }
+                            items(albumTargets, key = { it.id }) { target ->
+                                SyncTargetRulesCard(
+                                    target = target,
+                                    accounts = state.accounts,
+                                    rules = state.rules.filter { it.targetId == target.id },
+                                    recentLogs = state.recentLogs.filter { it.targetId == target.id },
+                                    onSaveRule = onSaveRule,
+                                    onSetRulesEnabled = onSetRulesEnabled,
+                                    onDeleteRule = onDeleteRule,
+                                    onOpenSyncChooser = onOpenSyncChooser,
+                                    onOpenDetail = { detailTargetId = target.id }
+                                )
+                            }
+                        }
+                        item { GroupLabel("本地目录") }
+                        if (directoryTargets.isEmpty()) {
+                            item {
+                                EmptyActionCard(
+                                    title = "还没有本地目录",
+                                    text = "选择一个本地文件夹后，可以像相册一样配置远程路径。",
+                                    actionText = "添加本地目录",
+                                    onClick = { directoryLauncher.launch(null) }
+                                )
+                            }
+                        } else {
+                            items(directoryTargets, key = { it.id }) { target ->
+                                SyncTargetRulesCard(
+                                    target = target,
+                                    accounts = state.accounts,
+                                    rules = state.rules.filter { it.targetId == target.id },
+                                    recentLogs = state.recentLogs.filter { it.targetId == target.id },
+                                    onSaveRule = onSaveRule,
+                                    onSetRulesEnabled = onSetRulesEnabled,
+                                    onDeleteRule = onDeleteRule,
+                                    onOpenSyncChooser = onOpenSyncChooser,
+                                    onOpenDetail = { detailTargetId = target.id }
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        SectionHeader(
+                            title = "最近记录",
+                            detail = if (state.recentLogs.isEmpty()) "" else "${state.recentLogs.size.coerceAtMost(50)} 条",
+                            action = null
                         )
                     }
+                    if (state.recentLogs.isEmpty()) {
+                        item {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = LinearColors.CardBg,
+                                border = BorderStroke(1.dp, LinearColors.CardBorder)
+                            ) {
+                                Text(
+                                    text = "暂无同步执行记录",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = LinearColors.TextPlaceholder,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        items(state.recentLogs, key = { it.id }) { log ->
+                            SyncLogCard(
+                                log = log,
+                                onOpenDetails = { onOpenSyncLogDetails(log) }
+                            )
+                        }
+                    }
+                    item { Spacer(Modifier.height(16.dp)) }
                 }
             }
         }
@@ -599,24 +752,31 @@ private fun PendingAuthorizationCard(
     count: Int,
     onResume: () -> Unit
 ) {
-    Card(
-        shape = RoundedCornerShape(8.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = LinearColors.Danger.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, LinearColors.DangerBorder)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Icon(Icons.Default.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+            Icon(Icons.Default.Error, contentDescription = null, tint = LinearColors.Danger)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text("有 $count 个删除等待确认", style = MaterialTheme.typography.titleSmall)
+                Text("有 $count 个删除等待确认", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = LinearColors.TextMain)
                 Text(
                     "将先重新检查 NAS 和手机当前状态，再打开系统回收站确认。",
-                    style = MaterialTheme.typography.bodySmall
+                    fontSize = 12.sp,
+                    color = LinearColors.TextMuted
                 )
             }
-            Button(onClick = onResume) { Text("继续") }
+            Button(
+                onClick = onResume,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = LinearColors.Danger, contentColor = Color.White)
+            ) { Text("继续") }
         }
     }
 }
@@ -629,44 +789,88 @@ private fun SyncOverviewCard(
 ) {
     val enabledRules = state.rules.count { it.enabled }
     val recent = state.recentLogs.firstOrNull()
-    Card(
-        shape = RoundedCornerShape(8.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    val cardShape = RoundedCornerShape(18.dp)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 6.dp,
+                shape = cardShape,
+                ambientColor = Color.Black.copy(alpha = 0.04f),
+                spotColor = Color.Black.copy(alpha = 0.05f)
+            ),
+        shape = cardShape,
+        color = LinearColors.CardBg,
+        border = BorderStroke(1.dp, LinearColors.CardBorder)
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(Icons.Default.Sync, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(LinearColors.AccentLight),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Sync,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = LinearColors.Accent
+                    )
+                }
                 Column(Modifier.weight(1f)) {
-                    Text("远程同步控制台", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
-                        recent?.let { "最近：${syncStatusLabel(it.status)} · ${formatSyncTime(it.createdAt)}" } ?: "配置账号和规则后即可手动同步",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                        text = "远程同步控制台",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = LinearColors.TextMain
+                    )
+                    Text(
+                        text = recent?.let { "最近：${syncStatusLabel(it.status)} · ${formatSyncTime(it.createdAt)}" }
+                            ?: "配置账号和规则后即可手动同步",
+                        fontSize = 12.sp,
+                        color = LinearColors.TextMuted
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OverviewMetric("账号", state.accounts.size, Modifier.weight(1f))
-                OverviewMetric("启用规则", enabledRules, Modifier.weight(1f))
-                OverviewMetric("同步对象", state.targets.size, Modifier.weight(1f))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OverviewMetric("账号", state.accounts.size, highlighted = false, modifier = Modifier.weight(1f))
+                OverviewMetric("启用规则", enabledRules, highlighted = false, modifier = Modifier.weight(1f))
+                OverviewMetric("同步对象", state.targets.size, highlighted = true, modifier = Modifier.weight(1f))
             }
-            HorizontalDivider()
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            HorizontalDivider(thickness = 1.dp, color = LinearColors.Divider)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text("后台同步与备份", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "每 ${state.syncScheduleSettings.interval.displayLabel()} 在有网络时检查备份和双向规则；移动模式只支持手动执行。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+                        text = "后台同步与备份",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = LinearColors.TextMain
+                    )
+                    Text(
+                        text = "每 ${state.syncScheduleSettings.interval.displayLabel()} 在有网络时检查备份和双向规则；移动模式只支持手动执行。",
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.5.sp,
+                        color = LinearColors.TextMuted
                     )
                 }
-                Switch(
+                LinearToggleSwitch(
                     checked = state.backgroundTwoWaySyncEnabled,
                     onCheckedChange = onSetBackgroundTwoWaySyncEnabled
                 )
             }
             if (state.backgroundTwoWaySyncEnabled) {
-                Text("检查间隔", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    text = "检查间隔",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = LinearColors.TextMuted
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -708,89 +912,170 @@ private fun SyncSafetySettingsCard(
     onOpenTrashCenter: () -> Unit,
     onReviewAllTwoWayRules: () -> Unit
 ) {
-    Card(
-        shape = RoundedCornerShape(8.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    val cardShape = RoundedCornerShape(18.dp)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 6.dp,
+                shape = cardShape,
+                ambientColor = Color.Black.copy(alpha = 0.04f),
+                spotColor = Color.Black.copy(alpha = 0.05f)
+            ),
+        shape = cardShape,
+        color = LinearColors.CardBg,
+        border = BorderStroke(1.dp, LinearColors.CardBorder)
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("删除保护", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "批量删除会在执行前暂停，并要求核对实际文件。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(LinearColors.AccentLight),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = LinearColors.Accent
                     )
                 }
-                Switch(
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "删除保护",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = LinearColors.TextMain
+                    )
+                    Text(
+                        text = "批量删除会在执行前暂停，并要求核对实际文件。",
+                        fontSize = 12.sp,
+                        color = LinearColors.TextMuted
+                    )
+                }
+                LinearToggleSwitch(
                     checked = settings.deletionGuardEnabled,
                     onCheckedChange = { onChange(settings.copy(deletionGuardEnabled = it)) }
                 )
             }
+            HorizontalDivider(thickness = 1.dp, color = LinearColors.Divider)
             if (settings.deletionGuardEnabled) {
-                SafetyNumberRow(
-                    label = "单次回收数量上限",
-                    value = settings.maxDeleteCount,
-                    suffix = "个",
-                    canDecrease = settings.maxDeleteCount > SyncSafetySettings.MIN_DELETE_COUNT,
-                    canIncrease = settings.maxDeleteCount < SyncSafetySettings.MAX_DELETE_COUNT,
-                    onDecrease = {
-                        onChange(settings.copy(maxDeleteCount = settings.maxDeleteCount - 5))
-                    },
-                    onIncrease = {
-                        onChange(settings.copy(maxDeleteCount = settings.maxDeleteCount + 5))
-                    }
-                )
-                SafetyNumberRow(
-                    label = "单个相册回收比例上限",
-                    value = settings.maxDeletePercent,
-                    suffix = "%",
-                    canDecrease = settings.maxDeletePercent > SyncSafetySettings.MIN_DELETE_PERCENT,
-                    canIncrease = settings.maxDeletePercent < SyncSafetySettings.MAX_DELETE_PERCENT,
-                    onDecrease = {
-                        onChange(settings.copy(maxDeletePercent = settings.maxDeletePercent - 5))
-                    },
-                    onIncrease = {
-                        onChange(settings.copy(maxDeletePercent = settings.maxDeletePercent + 5))
-                    }
-                )
-            }
-            HorizontalDivider()
-            Text("回收内容保留", style = MaterialTheme.typography.labelLarge)
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                SyncTrashRetention.entries.forEach { retention ->
-                    FilterChip(
-                        selected = settings.trashRetention == retention,
-                        onClick = { onChange(settings.copy(trashRetention = retention)) },
-                        label = { Text(retention.displayLabel()) }
+                Column {
+                    SafetyNumberRow(
+                        label = "单次回收数量上限",
+                        value = settings.maxDeleteCount,
+                        suffix = "个",
+                        canDecrease = settings.maxDeleteCount > SyncSafetySettings.MIN_DELETE_COUNT,
+                        canIncrease = settings.maxDeleteCount < SyncSafetySettings.MAX_DELETE_COUNT,
+                        onDecrease = {
+                            onChange(settings.copy(maxDeleteCount = settings.maxDeleteCount - 5))
+                        },
+                        onIncrease = {
+                            onChange(settings.copy(maxDeleteCount = settings.maxDeleteCount + 5))
+                        }
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = LinearColors.Divider)
+                    SafetyNumberRow(
+                        label = "单个相册回收比例上限",
+                        value = settings.maxDeletePercent,
+                        suffix = "%",
+                        canDecrease = settings.maxDeletePercent > SyncSafetySettings.MIN_DELETE_PERCENT,
+                        canIncrease = settings.maxDeletePercent < SyncSafetySettings.MAX_DELETE_PERCENT,
+                        onDecrease = {
+                            onChange(settings.copy(maxDeletePercent = settings.maxDeletePercent - 5))
+                        },
+                        onIncrease = {
+                            onChange(settings.copy(maxDeletePercent = settings.maxDeletePercent + 5))
+                        }
                     )
                 }
             }
-            Text(
-                "NAS 和已授权本地目录会按此期限清理；Android 系统相册仍以系统回收站期限为准。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
-            )
-            OutlinedButton(
-                onClick = onOpenTrashCenter,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Default.History, contentDescription = null)
-                Text("同步回收站 ($activeTrashCount)", modifier = Modifier.padding(start = 6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "回收内容保留",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = LinearColors.TextMuted
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(LinearColors.DropdownBg)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    SyncTrashRetention.entries.forEach { retention ->
+                        val active = settings.trashRetention == retention
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .then(
+                                    if (active) {
+                                        Modifier.shadow(
+                                            elevation = 3.dp,
+                                            shape = RoundedCornerShape(8.dp),
+                                            ambientColor = Color.Black.copy(alpha = 0.06f),
+                                            spotColor = Color.Black.copy(alpha = 0.06f)
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) Color.White else Color.Transparent)
+                                .clickable { onChange(settings.copy(trashRetention = retention)) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = retention.displayLabel(),
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) LinearColors.Accent else LinearColors.TextMuted
+                            )
+                        }
+                    }
+                }
             }
-            OutlinedButton(
-                onClick = onReviewAllTwoWayRules,
-                modifier = Modifier.fillMaxWidth()
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black.copy(alpha = 0.025f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                Icon(Icons.Default.Sync, contentDescription = null)
-                Text("检查全部后台规则", modifier = Modifier.padding(start = 6.dp))
+                Text(
+                    text = "NAS 和已授权本地目录会按此期限清理；Android 系统相册仍以系统回收站期限为准。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 17.sp,
+                    color = LinearColors.TextMuted
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LinearActionTile(
+                    label = "同步回收站 ($activeTrashCount)",
+                    icon = Icons.Rounded.History,
+                    iconTint = LinearColors.Accent,
+                    onClick = onOpenTrashCenter,
+                    modifier = Modifier.weight(1f)
+                )
+                LinearActionTile(
+                    label = "检查全部规则",
+                    icon = Icons.Rounded.Sync,
+                    iconTint = LinearColors.TextMuted,
+                    onClick = onReviewAllTwoWayRules,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }
@@ -1061,17 +1346,71 @@ private fun SafetyNumberRow(
     onIncrease: () -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        IconButton(onClick = onDecrease, enabled = canDecrease) {
-            Icon(Icons.Default.Remove, contentDescription = "减少$label")
-        }
-        Text("$value$suffix", style = MaterialTheme.typography.titleSmall)
-        IconButton(onClick = onIncrease, enabled = canIncrease) {
-            Icon(Icons.Default.Add, contentDescription = "增加$label")
+        Text(
+            text = label,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 10.dp),
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = LinearColors.TextMain
+        )
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color.White,
+            border = BorderStroke(1.dp, LinearColors.CardBorder)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .background(Color.Black.copy(alpha = 0.015f))
+                        .alpha(if (canDecrease) 1f else 0.35f)
+                        .clickable(enabled = canDecrease, onClick = onDecrease),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("−", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = LinearColors.TextMuted)
+                }
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(30.dp)
+                        .background(LinearColors.Divider)
+                )
+                Text(
+                    text = "$value$suffix",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = LinearColors.TextMain,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .widthIn(min = 52.dp)
+                        .padding(horizontal = 6.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(30.dp)
+                        .background(LinearColors.Divider)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .background(Color.Black.copy(alpha = 0.015f))
+                        .alpha(if (canIncrease) 1f else 0.35f)
+                        .clickable(enabled = canIncrease, onClick = onIncrease),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("+", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = LinearColors.TextMuted)
+                }
+            }
         }
     }
 }
@@ -1082,9 +1421,13 @@ private fun ScheduleToggleRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = LinearColors.TextMain)
+        LinearToggleSwitch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -1096,23 +1439,77 @@ private fun SyncInterval.displayLabel(): String = when (this) {
 }
 
 @Composable
-private fun OverviewMetric(label: String, value: Int, modifier: Modifier = Modifier) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(value.toString(), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
+private fun OverviewMetric(
+    label: String,
+    value: Int,
+    highlighted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(
+                if (highlighted) {
+                    Brush.linearGradient(
+                        listOf(Color.White.copy(alpha = 0.94f), LinearColors.AccentSurfaceEnd)
+                    )
+                } else {
+                    SolidColor(Color.White.copy(alpha = 0.74f))
+                }
+            )
+            .border(
+                BorderStroke(
+                    1.dp,
+                    if (highlighted) LinearColors.AccentBorder else LinearColors.Divider
+                ),
+                shape
+            )
+            .padding(horizontal = 10.dp, vertical = 11.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = value.toString(),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = if (highlighted) LinearColors.Accent else LinearColors.TextMain,
+                lineHeight = 22.sp
+            )
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                color = LinearColors.TextMuted
+            )
+        }
     }
 }
 
 @Composable
 private fun SectionHeader(title: String, detail: String, action: (@Composable () -> Unit)?) {
     Row(
-        Modifier.fillMaxWidth().padding(top = 8.dp),
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, end = 4.dp, top = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.2).sp,
+                color = LinearColors.TextMain
+            )
+            if (detail.isNotBlank()) {
+                Text(
+                    text = detail,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = LinearColors.TextMuted
+                )
+            }
         }
         action?.invoke()
     }
@@ -1122,30 +1519,196 @@ private fun SectionHeader(title: String, detail: String, action: (@Composable ()
 private fun GroupLabel(text: String) {
     Text(
         text = text,
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(top = 4.dp)
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = LinearColors.Accent,
+        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
     )
 }
 
 @Composable
 private fun EmptyActionCard(title: String, text: String, actionText: String?, onClick: () -> Unit) {
-    Card(
-        shape = RoundedCornerShape(8.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    val shape = RoundedCornerShape(16.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.58f))
+            .drawBehind {
+                val stroke = Stroke(
+                    width = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                )
+                drawRoundRect(
+                    color = Color.Black.copy(alpha = 0.14f),
+                    cornerRadius = CornerRadius(16.dp.toPx(), 16.dp.toPx()),
+                    style = stroke
+                )
+            }
+            .padding(horizontal = 16.dp, vertical = 15.dp)
     ) {
-        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall)
-                Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = title,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = LinearColors.TextMain
+                )
+                Text(
+                    text = text,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.5.sp,
+                    color = LinearColors.TextMuted
+                )
             }
             if (actionText != null) {
-                TextButton(onClick = onClick) { Text(actionText) }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(LinearColors.AccentLight)
+                        .clickable(onClick = onClick)
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = actionText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = LinearColors.Accent
+                    )
+                }
             }
         }
     }
 }
 
+@Composable
+private fun LinearToggleSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .size(width = 44.dp, height = 24.dp)
+            .clip(CircleShape)
+            .background(if (checked) LinearColors.Accent else Color.Black.copy(alpha = 0.12f))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = { onCheckedChange(!checked) }
+            )
+            .padding(2.dp),
+        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .shadow(2.dp, CircleShape)
+                .clip(CircleShape)
+                .background(Color.White)
+        )
+    }
+}
+
+@Composable
+private fun LinearActionTile(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    iconTint: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(11.dp)
+    Surface(
+        modifier = modifier
+            .shadow(3.dp, shape, ambientColor = Color.Black.copy(alpha = 0.03f), spotColor = Color.Black.copy(alpha = 0.04f))
+            .clip(shape)
+            .clickable(onClick = onClick),
+        shape = shape,
+        color = Color.White,
+        border = BorderStroke(1.dp, LinearColors.CardBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = iconTint)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = LinearColors.TextMain,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun LinearDarkPrimarySmallButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(9.dp)
+    Surface(
+        modifier = Modifier
+            .shadow(4.dp, shape, ambientColor = Color.Black.copy(alpha = 0.14f), spotColor = Color.Black.copy(alpha = 0.14f))
+            .clip(shape)
+            .clickable(onClick = onClick),
+        shape = shape,
+        color = LinearColors.TextMain
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color.White)
+            Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun LinearWhiteSmallButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    iconTint: Color,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(9.dp)
+    Surface(
+        modifier = Modifier
+            .shadow(3.dp, shape, ambientColor = Color.Black.copy(alpha = 0.03f), spotColor = Color.Black.copy(alpha = 0.04f))
+            .clip(shape)
+            .clickable(onClick = onClick),
+        shape = shape,
+        color = Color.White,
+        border = BorderStroke(1.dp, LinearColors.CardBorder)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = iconTint)
+            Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = LinearColors.TextMain)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AccountEditorDialog(
     account: SyncAccount?,
@@ -1163,6 +1726,9 @@ private fun AccountEditorDialog(
     var username by remember(account?.id) { mutableStateOf(account?.username.orEmpty()) }
     var password by remember(account?.id) { mutableStateOf(account?.password.orEmpty()) }
     var remoteRoot by remember(account?.id) { mutableStateOf(account?.defaultRemoteRoot ?: "/") }
+    var showPassword by remember(account?.id) { mutableStateOf(false) }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     fun draft() = SyncAccountDraft(
         id = account?.id,
@@ -1177,72 +1743,495 @@ private fun AccountEditorDialog(
         defaultRemoteRoot = remoteRoot
     )
 
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(if (account == null) "新增同步账号" else "编辑同步账号") },
-        text = {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                item {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = protocol == SyncProtocol.SMB,
-                            onClick = {
-                                protocol = SyncProtocol.SMB
-                                if (port.isBlank() || port == "21") port = "445"
-                            },
-                            label = { Text("SMB") }
-                        )
-                        FilterChip(
-                            selected = protocol == SyncProtocol.FTP,
-                            onClick = {
-                                protocol = SyncProtocol.FTP
-                                if (port.isBlank() || port == "445") port = "21"
-                            },
-                            label = { Text("FTP") }
-                        )
-                    }
-                }
-                if (protocol == SyncProtocol.FTP) {
-                    item {
-                        Text(
-                            "当前 FTP 连接未加密，账号密码和文件内容可能被网络中的其他设备看到。仅建议在可信局域网使用。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-                item { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("账号名称") }, modifier = Modifier.fillMaxWidth()) }
-                item { OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("服务器地址") }, modifier = Modifier.fillMaxWidth()) }
-                item { OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("端口") }, modifier = Modifier.fillMaxWidth()) }
-                if (protocol == SyncProtocol.SMB) {
-                    item { OutlinedTextField(value = share, onValueChange = { share = it }, label = { Text("共享名") }, modifier = Modifier.fillMaxWidth()) }
-                    item { OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("域名，可选") }, modifier = Modifier.fillMaxWidth()) }
-                }
-                item { OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("用户名") }, modifier = Modifier.fillMaxWidth()) }
-                item {
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("密码") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                item { OutlinedTextField(value = remoteRoot, onValueChange = { remoteRoot = it }, label = { Text("默认远程目录") }, modifier = Modifier.fillMaxWidth()) }
-            }
-        },
-        confirmButton = {
-            Button(enabled = !isTesting, onClick = { onSaveAccount(draft()) }) {
-                Text(if (isTesting) "测试中" else "测试并保存")
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(enabled = !isTesting, onClick = { onTestAccount(draft()) }) { Text("测试连接") }
-                TextButton(onClick = onDismiss) { Text("取消") }
+        sheetState = sheetState,
+        containerColor = Color(0xFFFCFCFC),
+        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+        scrimColor = Color(0xFF111111).copy(alpha = 0.38f),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp, bottom = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 40.dp, height = 4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.Black.copy(alpha = 0.14f))
+                )
             }
         }
-    )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = if (account == null) "新增同步账号" else "编辑同步账号",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.3).sp,
+                        color = LinearColors.TextMain
+                    )
+                    Text(
+                        text = "连接测试通过后即可保存配置",
+                        fontSize = 11.5.sp,
+                        color = LinearColors.TextMuted
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.045f))
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "关闭",
+                        modifier = Modifier.size(16.dp),
+                        tint = LinearColors.TextMuted
+                    )
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = LinearColors.CardBorder)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = 0.045f))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    ProtocolSegmentItem(
+                        label = "SMB / CIFS",
+                        selected = protocol == SyncProtocol.SMB,
+                        onClick = {
+                            protocol = SyncProtocol.SMB
+                            if (port.isBlank() || port == "21") port = "445"
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ProtocolSegmentItem(
+                        label = "FTP",
+                        selected = protocol == SyncProtocol.FTP,
+                        onClick = {
+                            protocol = SyncProtocol.FTP
+                            if (port.isBlank() || port == "445") port = "21"
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (protocol == SyncProtocol.FTP) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(LinearColors.Danger.copy(alpha = 0.08f))
+                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = "当前 FTP 连接未加密，账号密码和文件内容可能被网络中的其他设备看到，仅建议在可信局域网使用。",
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = LinearColors.Danger
+                        )
+                    }
+                }
+
+                LinearFormField(
+                    label = "账号名称",
+                    value = name,
+                    onValueChange = { name = it },
+                    placeholder = "例如：客厅 NAS / 个人服务器"
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    LinearFormField(
+                        label = "服务器地址",
+                        value = host,
+                        onValueChange = { host = it },
+                        placeholder = "IP 或主机名",
+                        monospace = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    LinearFormField(
+                        label = "端口",
+                        value = port,
+                        onValueChange = { port = it },
+                        placeholder = if (protocol == SyncProtocol.SMB) "445" else "21",
+                        monospace = true,
+                        keyboardType = KeyboardType.Number,
+                        modifier = Modifier.width(92.dp)
+                    )
+                }
+
+                FormGroupDivider("路径与共享")
+
+                if (protocol == SyncProtocol.SMB) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        LinearFormField(
+                            label = "共享名",
+                            value = share,
+                            onValueChange = { share = it },
+                            placeholder = "Photos",
+                            monospace = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        LinearFormField(
+                            label = "域名",
+                            optionalTag = "可选",
+                            value = domain,
+                            onValueChange = { domain = it },
+                            placeholder = "WORKGROUP",
+                            monospace = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                LinearFormField(
+                    label = "默认远程目录",
+                    value = remoteRoot,
+                    onValueChange = { remoteRoot = it },
+                    placeholder = "/",
+                    monospace = true
+                )
+
+                FormGroupDivider("身份验证")
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    LinearFormField(
+                        label = "用户名",
+                        value = username,
+                        onValueChange = { username = it },
+                        placeholder = "admin",
+                        monospace = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    LinearFormField(
+                        label = "密码",
+                        value = password,
+                        onValueChange = { password = it },
+                        placeholder = "••••••••",
+                        monospace = true,
+                        isPassword = true,
+                        passwordVisible = showPassword,
+                        onTogglePasswordVisibility = { showPassword = !showPassword },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = LinearColors.CardBorder)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.White.copy(alpha = 0.88f))
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .width(116.dp)
+                        .height(44.dp)
+                        .alpha(if (isTesting) 0.55f else 1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = !isTesting, onClick = { onTestAccount(draft()) }),
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, LinearColors.CardBorder)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NetworkCheck,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = LinearColors.Accent
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "测试连接",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = LinearColors.TextMain
+                        )
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .alpha(if (isTesting) 0.7f else 1f)
+                        .shadow(
+                            elevation = 6.dp,
+                            shape = RoundedCornerShape(12.dp),
+                            ambientColor = Color.Black.copy(alpha = 0.16f),
+                            spotColor = Color.Black.copy(alpha = 0.16f)
+                        )
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = !isTesting, onClick = { onSaveAccount(draft()) }),
+                    shape = RoundedCornerShape(12.dp),
+                    color = LinearColors.TextMain
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isTesting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "测试中...",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = Color.White
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "测试并保存",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProtocolSegmentItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .then(
+                if (selected) {
+                    Modifier.shadow(
+                        elevation = 3.dp,
+                        shape = RoundedCornerShape(9.dp),
+                        ambientColor = Color.Black.copy(alpha = 0.06f),
+                        spotColor = Color.Black.copy(alpha = 0.06f)
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (selected) Color.White else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(LinearColors.Accent)
+                )
+            }
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) LinearColors.TextMain else LinearColors.TextMuted
+            )
+        }
+    }
+}
+
+@Composable
+private fun FormGroupDivider(title: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = title,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.3.sp,
+            color = LinearColors.TextPlaceholder
+        )
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            thickness = 1.dp,
+            color = LinearColors.Divider
+        )
+    }
+}
+
+@Composable
+private fun LinearFormField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    optionalTag: String? = null,
+    monospace: Boolean = false,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    isPassword: Boolean = false,
+    passwordVisible: Boolean = false,
+    onTogglePasswordVisibility: (() -> Unit)? = null
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(11.dp)
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = LinearColors.TextMuted
+            )
+            if (!optionalTag.isNullOrBlank()) {
+                Text(
+                    text = optionalTag,
+                    fontSize = 10.5.sp,
+                    color = LinearColors.TextPlaceholder
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(shape)
+                .background(if (focused) Color.White else LinearColors.CardBg)
+                .border(
+                    width = if (focused) 1.5.dp else 1.dp,
+                    color = if (focused) LinearColors.Accent else LinearColors.CardBorder,
+                    shape = shape
+                )
+                .padding(horizontal = 13.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            fontSize = 13.sp,
+                            color = LinearColors.TextPlaceholder,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    BasicTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            fontSize = if (monospace) 13.sp else 13.5.sp,
+                            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                            color = LinearColors.TextMain
+                        ),
+                        cursorBrush = SolidColor(LinearColors.Accent),
+                        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+                        visualTransformation = if (isPassword && !passwordVisible) {
+                            PasswordVisualTransformation()
+                        } else {
+                            VisualTransformation.None
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { focused = it.isFocused }
+                    )
+                }
+                if (isPassword && onTogglePasswordVisibility != null) {
+                    Icon(
+                        imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                        modifier = Modifier
+                            .padding(start = 6.dp)
+                            .size(16.dp)
+                            .clickable(onClick = onTogglePasswordVisibility),
+                        tint = LinearColors.TextPlaceholder
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1253,18 +2242,33 @@ private fun AccountCard(
     onDeleteAccount: () -> Unit
 ) {
     val enabledRules = rules.count { it.enabled }
-    Card(shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+    val shape = RoundedCornerShape(16.dp)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(4.dp, shape, ambientColor = Color.Black.copy(alpha = 0.04f), spotColor = Color.Black.copy(alpha = 0.04f)),
+        shape = shape,
+        color = LinearColors.CardBg,
+        border = BorderStroke(1.dp, LinearColors.CardBorder)
+    ) {
         Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(account.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    AssistChip(onClick = {}, label = { Text(account.protocol.name) })
+                    Text(account.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = LinearColors.TextMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(LinearColors.AccentLight)
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                    ) {
+                        Text(account.protocol.name, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = LinearColors.Accent)
+                    }
                 }
-                Text("${account.host}:${account.port}", style = MaterialTheme.typography.bodySmall)
-                Text("$enabledRules 个启用规则", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
+                Text("${account.host}:${account.port}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = LinearColors.TextMuted)
+                Text("$enabledRules 个启用规则", fontSize = 11.5.sp, color = LinearColors.TextPlaceholder)
             }
-            IconButton(onClick = onEditAccount) { Icon(Icons.Default.Edit, contentDescription = "编辑账号") }
-            IconButton(onClick = onDeleteAccount) { Icon(Icons.Default.Delete, contentDescription = "删除账号") }
+            IconButton(onClick = onEditAccount) { Icon(Icons.Default.Edit, contentDescription = "编辑账号", tint = LinearColors.TextMuted) }
+            IconButton(onClick = onDeleteAccount) { Icon(Icons.Default.Delete, contentDescription = "删除账号", tint = LinearColors.Danger) }
         }
     }
 }
@@ -1278,12 +2282,23 @@ private fun SyncTargetRulesCard(
     onSaveRule: (String, SyncTarget, String, SyncMode, SyncConflictPolicy, Boolean) -> Unit,
     onSetRulesEnabled: (String, Boolean) -> Unit,
     onDeleteRule: (String, String) -> Unit,
-    onOpenSyncChooser: (SyncTarget) -> Unit
+    onOpenSyncChooser: (SyncTarget) -> Unit,
+    onOpenDetail: () -> Unit = {}
 ) {
     var expanded by remember(target.id) { mutableStateOf(false) }
     val enabledRules = rules.count { it.enabled }
     val lastLog = recentLogs.firstOrNull()
-    Card(shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+    val shape = RoundedCornerShape(16.dp)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(4.dp, shape, ambientColor = Color.Black.copy(alpha = 0.04f), spotColor = Color.Black.copy(alpha = 0.04f))
+            .clip(shape)
+            .clickable(onClick = onOpenDetail),
+        shape = shape,
+        color = LinearColors.CardBg,
+        border = BorderStroke(1.dp, LinearColors.CardBorder)
+    ) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(
@@ -1470,33 +2485,6 @@ private fun AccountRuleRow(
 }
 
 @Composable
-private fun SyncChooserDialog(
-    target: SyncTarget,
-    accounts: List<SyncAccount>,
-    onDismiss: () -> Unit,
-    onPreview: (String?) -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Default.Sync, contentDescription = null) },
-        title = { Text("同步 ${target.name}") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (accounts.size > 1) {
-                    Button(onClick = { onPreview(null) }, modifier = Modifier.fillMaxWidth()) { Text("全部账号同步") }
-                }
-                accounts.forEach { account ->
-                    OutlinedButton(onClick = { onPreview(account.id) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("使用 ${account.name}")
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
-    )
-}
-
-@Composable
 private fun SummaryChip(label: String, value: Int) {
     AssistChip(onClick = {}, label = { Text("$label $value") })
 }
@@ -1614,7 +2602,12 @@ private fun SyncStatusCard(
     canCancel: Boolean,
     onCancel: () -> Unit
 ) {
-    Card(shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = Color.White.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, LinearColors.AccentBorder)
+    ) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 CircularProgressIndicator()
@@ -1659,7 +2652,15 @@ private fun SyncLogCard(log: SyncLogEntity, onOpenDetails: () -> Unit) {
     val message = log.message?.takeIf { it.isNotBlank() }
     var expanded by remember(log.id) { mutableStateOf(false) }
     val canExpand = message?.contains('\n') == true || (message?.length ?: 0) > 96
-    Card(shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+    val shape = RoundedCornerShape(16.dp)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(4.dp, shape, ambientColor = Color.Black.copy(alpha = 0.04f), spotColor = Color.Black.copy(alpha = 0.04f)),
+        shape = shape,
+        color = LinearColors.CardBg,
+        border = BorderStroke(1.dp, LinearColors.CardBorder)
+    ) {
         Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Icon(if (log.status == "COMPLETED") Icons.Default.History else Icons.Default.SyncProblem, contentDescription = null)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {

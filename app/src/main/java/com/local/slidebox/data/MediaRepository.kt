@@ -258,9 +258,12 @@ class MediaRepository(
 
     private fun tryMovePhotoToAlbum(photo: PhotoItem, albumName: String): MediaOperationResult {
         val targetPath = FileMoveHelper.normalizePicturesPath(albumName)
+        val displayName = FileMoveHelper.uniqueDisplayName(photo.displayName) { candidate ->
+            displayNameExists(targetPath, candidate, photo.id)
+        }
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.RELATIVE_PATH, targetPath)
-            put(MediaStore.Images.Media.DISPLAY_NAME, FileMoveHelper.uniqueDisplayName(photo.displayName))
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
         }
         return try {
             val updated = resolver.update(photo.uri, values, null, null)
@@ -276,6 +279,19 @@ class MediaRepository(
         } catch (exception: Exception) {
             MediaOperationResult.Failed(exception.message ?: "移动失败")
         }
+    }
+
+    private fun displayNameExists(targetPath: String, displayName: String, movingPhotoId: Long): Boolean {
+        val selection = "${MediaStore.Images.Media.RELATIVE_PATH} = ? AND " +
+            "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND " +
+            "${MediaStore.Images.Media._ID} <> ?"
+        return resolver.query(
+            MediaStoreHelper.imageCollection,
+            arrayOf(MediaStore.Images.Media._ID),
+            selection,
+            arrayOf(targetPath, displayName, movingPhotoId.toString()),
+            null
+        )?.use { cursor -> cursor.moveToFirst() } ?: false
     }
 
     private fun recoverPermission(exception: SecurityException): MediaOperationResult.PermissionRequired? {

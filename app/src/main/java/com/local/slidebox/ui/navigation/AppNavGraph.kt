@@ -111,6 +111,7 @@ fun AppNavGraph(
             SortScreen(
                 state = state,
                 onBack = { navController.popBackStack() },
+                onSelectSource = vm::selectSource,
                 onPrevious = vm::previousPhoto,
                 onNext = vm::nextPhoto,
                 onDelete = vm::deleteCurrentPhoto,

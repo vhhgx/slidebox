@@ -20,10 +20,17 @@ import com.local.slidebox.data.sync.toDisplayText
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+
+data class AlbumSyncBadgeInfo(
+    val configured: Boolean,
+    val hasSynced: Boolean,
+    val subtitle: String
+)
 
 data class AlbumUiState(
     val isLoading: Boolean = false,
@@ -32,6 +39,7 @@ data class AlbumUiState(
     val syncStatusText: String? = null,
     val albums: List<AlbumItem> = emptyList(),
     val configuredSyncAlbumIds: Set<String> = emptySet(),
+    val albumSyncInfo: Map<String, AlbumSyncBadgeInfo> = emptyMap(),
     val syncingAlbumId: String? = null,
     val syncAccounts: List<SyncAccount> = emptyList(),
     val selectedSyncAlbum: AlbumItem? = null,
@@ -55,13 +63,31 @@ class AlbumViewModel(
     init {
         syncRepository?.let { repository ->
             viewModelScope.launch {
-                repository.rules.collect { rules ->
+                combine(repository.rules, repository.accounts) { rules, accounts ->
+                    val accountsById = accounts.associateBy { it.id }
+                    val albumRules = rules.filter { it.enabled && it.targetId.startsWith("album:") }
+                    val configuredIds = albumRules
+                        .map { it.targetId.removePrefix("album:") }
+                        .toSet()
+                    val infoMap = albumRules
+                        .groupBy { it.targetId.removePrefix("album:") }
+                        .mapValues { (_, grouped) ->
+                            val primary = grouped.first()
+                            val account = accountsById[primary.accountId]
+                            val prefix = account?.protocol?.name ?: "SYNC"
+                            val pathLabel = primary.remotePath.ifBlank { primary.targetName }
+                            AlbumSyncBadgeInfo(
+                                configured = true,
+                                hasSynced = grouped.any { it.lastSyncAt != null },
+                                subtitle = "$prefix · $pathLabel"
+                            )
+                        }
+                    configuredIds to infoMap
+                }.collect { (configuredIds, infoMap) ->
                     _uiState.update { state ->
                         state.copy(
-                            configuredSyncAlbumIds = rules
-                                .filter { it.enabled && it.targetId.startsWith("album:") }
-                                .map { it.targetId.removePrefix("album:") }
-                                .toSet()
+                            configuredSyncAlbumIds = configuredIds,
+                            albumSyncInfo = infoMap
                         )
                     }
                 }

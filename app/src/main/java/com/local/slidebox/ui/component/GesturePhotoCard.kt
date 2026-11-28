@@ -5,23 +5,33 @@ import androidx.compose.animation.core.AnimationVector2D
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.TwoWayConverter
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import coil.imageLoader
 import com.local.slidebox.data.model.PhotoItem
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -39,7 +49,11 @@ fun GesturePhotoCard(
     onSwipeRight: () -> Unit,
     onSwipeTopRight: () -> Unit,
     onTopRightCommitted: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    cardCornerRadius: Dp = 0.dp,
+    cardBackgroundColor: Color = Color.Transparent,
+    cardBorderColor: Color = Color.Transparent,
+    underlayMaskColor: Color = Color.Black
 ) {
     var drag by remember(photo?.id) { mutableStateOf(Offset.Zero) }
     var commit by remember(photo?.id) { mutableStateOf<SwipeCommit?>(null) }
@@ -75,9 +89,23 @@ fun GesturePhotoCard(
     val displayScale = if (isAnimating) animatedScale.value else dragScale
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val context = LocalContext.current
         val density = LocalDensity.current
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
+        val maxWidthInt = constraints.maxWidth
+        val maxHeightInt = constraints.maxHeight
+
+        LaunchedEffect(previousPhoto?.uri, nextPhoto?.uri, maxWidthInt, maxHeightInt) {
+            if (maxWidthInt <= 0 || maxHeightInt <= 0) return@LaunchedEffect
+            val loader = context.imageLoader
+            nextPhoto?.let { target ->
+                loader.enqueue(buildPhotoImageRequest(context, target, maxWidthInt, maxHeightInt))
+            }
+            previousPhoto?.let { target ->
+                loader.enqueue(buildPhotoImageRequest(context, target, maxWidthInt, maxHeightInt))
+            }
+        }
 
         Box(
             modifier = Modifier
@@ -188,13 +216,54 @@ fun GesturePhotoCard(
                     }
                 }
         ) {
+            val useFloatingPhotoStyle = cardCornerRadius > 0.dp && cardBackgroundColor == Color.Transparent
+            val useCardFrame = cardCornerRadius > 0.dp && !useFloatingPhotoStyle
+            val cardShape = RoundedCornerShape(cardCornerRadius)
+
             if (showUnderlay) {
-                PhotoViewer(photo = underlayPhoto)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = overlayAlpha))
-                )
+                when {
+                    useFloatingPhotoStyle -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    alpha = (1f - overlayAlpha).coerceIn(0f, 1f)
+                                }
+                        ) {
+                            PhotoViewer(
+                                photo = underlayPhoto,
+                                drawBackground = false,
+                                cornerRadius = cardCornerRadius,
+                                borderColor = cardBorderColor,
+                                shadowElevation = 10.dp
+                            )
+                        }
+                    }
+                    useCardFrame -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(cardShape)
+                                .background(cardBackgroundColor)
+                                .border(BorderStroke(1.dp, cardBorderColor), cardShape)
+                        ) {
+                            PhotoViewer(photo = underlayPhoto, drawBackground = false)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(underlayMaskColor.copy(alpha = overlayAlpha))
+                            )
+                        }
+                    }
+                    else -> {
+                        PhotoViewer(photo = underlayPhoto)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(underlayMaskColor.copy(alpha = overlayAlpha))
+                        )
+                    }
+                }
             }
 
             Box(
@@ -207,8 +276,30 @@ fun GesturePhotoCard(
                         scaleY = displayScale
                         rotationZ = if (isTopRightDrag) displayOffset.x / 44f else displayOffset.x / 90f
                     }
+                    .then(
+                        if (useCardFrame) {
+                            Modifier
+                                .shadow(
+                                    elevation = 12.dp,
+                                    shape = cardShape,
+                                    ambientColor = Color.Black.copy(alpha = 0.12f),
+                                    spotColor = Color.Black.copy(alpha = 0.14f)
+                                )
+                                .clip(cardShape)
+                                .background(cardBackgroundColor)
+                                .border(BorderStroke(1.dp, cardBorderColor), cardShape)
+                        } else {
+                            Modifier
+                        }
+                    )
             ) {
-                PhotoViewer(photo = photo, drawBackground = false)
+                PhotoViewer(
+                    photo = photo,
+                    drawBackground = false,
+                    cornerRadius = if (useFloatingPhotoStyle) cardCornerRadius else 0.dp,
+                    borderColor = if (useFloatingPhotoStyle) cardBorderColor else Color.Transparent,
+                    shadowElevation = if (useFloatingPhotoStyle) 14.dp else 0.dp
+                )
             }
         }
     }

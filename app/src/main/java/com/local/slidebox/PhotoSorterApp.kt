@@ -2,6 +2,10 @@ package com.local.slidebox
 
 import android.app.Application
 import androidx.room.Room
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.decode.ImageDecoderDecoder
+import coil.memory.MemoryCache
 import com.local.slidebox.data.AlbumRepository
 import com.local.slidebox.data.MediaRepository
 import com.local.slidebox.data.SortHistoryRepository
@@ -9,7 +13,7 @@ import com.local.slidebox.data.db.AppDatabase
 import com.local.slidebox.data.sync.SyncRepository
 import com.local.slidebox.data.sync.SyncTrashCleanupScheduler
 
-class PhotoSorterApp : Application() {
+class PhotoSorterApp : Application(), ImageLoaderFactory {
     lateinit var database: AppDatabase
         private set
 
@@ -53,4 +57,16 @@ class PhotoSorterApp : Application() {
         )
         SyncTrashCleanupScheduler.schedule(this)
     }
+
+    override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
+        .components {
+            add(ImageDecoderDecoder.Factory())
+        }
+        .memoryCache {
+            MemoryCache.Builder(this)
+                .maxSizePercent(0.25)
+                .build()
+        }
+        .crossfade(false)
+        .build()
 }
