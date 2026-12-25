@@ -62,6 +62,12 @@ class SyncRepository(
 ) {
     private val cancelRequested = AtomicBoolean(false)
     private val syncInProgress = AtomicBoolean(false)
+    private val logWriter = SyncLogWriter(logDao::insert, logDao::insertDetails, trashDao::attachLog)
+    private val mediaTrash = MediaTrashRecovery(
+        getByOperationId = trashDao::getByOperationId,
+        save = trashDao::upsert,
+        query = { path -> mediaRepository.queryTrashState(Uri.parse(path)) }
+    )
     private val mediaRestores = MediaRestoreRecovery(
         getById = trashDao::getById,
         save = trashDao::upsert,
@@ -1984,8 +1990,7 @@ class SyncRepository(
         originalPath: String,
         treeUri: String?,
         trashPath: String? = null,
-        authorizationBatchId: String? = null,
-        initialStatus: SyncTrashStatus = SyncTrashStatus.MOVING
+        authorization: MediaTrashAuthorization? = null
     ): Result<SyncTrashRecordEntity> = runCatching {
         val existing = trashDao.getByOperationId(operation.id)
         if (existing?.statusValue() in setOf(SyncTrashStatus.RESTORED, SyncTrashStatus.PURGED)) {
@@ -1998,7 +2003,7 @@ class SyncRepository(
         val record = SyncTrashRecordEntity(
             id = existing?.id ?: operation.id,
             operationId = operation.id,
-            authorizationBatchId = authorizationBatchId,
+            authorizationBatchId = null,
             logId = existing?.logId,
             side = side.name,
             accountId = operation.accountId,
@@ -2014,7 +2019,7 @@ class SyncRepository(
             displayName = operation.displayName,
             size = operation.size,
             contentHash = null,
-            status = initialStatus.name,
+            status = SyncTrashStatus.MOVING.name,
             createdAt = existing?.createdAt ?: now,
             trashedAt = null,
             expiresAt = null,
@@ -2023,8 +2028,9 @@ class SyncRepository(
             updatedAt = now,
             lastError = null
         )
-        trashDao.upsert(record)
-        record
+        val prepared = authorization?.pending(record) ?: record
+        trashDao.upsert(prepared)
+        prepared
     }
 
     private suspend fun completeTrashRecord(
@@ -2057,8 +2063,18 @@ class SyncRepository(
         }
     }
 
+    internal class MediaTrashAuthorization(private val logId: String) {
+        val batchId: String = UUID.randomUUID().toString()
+
+        fun pending(record: SyncTrashRecordEntity) = record.copy(
+            authorizationBatchId = batchId,
+            logId = logId,
+            status = SyncTrashStatus.PENDING_AUTHORIZATION.name
+        )
+    }
+
     private suspend fun prepareMediaTrashBatch(
-        @Suppress("UNUSED_PARAMETER") rule: SyncRule,
+        logId: String,
         photos: List<PhotoItem>,
         operationsByPhoto: Map<PhotoItem, SyncOperation>
     ): Result<MediaTrashBatchTracking> {
@@ -2067,8 +2083,7 @@ class SyncRepository(
                 UnsupportedOperationException("Android 10 不支持可恢复的相册同步回收")
             )
         }
-        val authorizationBatchId = UUID.randomUUID().toString()
-        val initialStatus = SyncTrashStatus.PENDING_AUTHORIZATION
+        val authorization = MediaTrashAuthorization(logId)
         val records = mutableListOf<SyncTrashRecordEntity>()
         return try {
             photos.forEach { photo ->
@@ -2084,11 +2099,10 @@ class SyncRepository(
                     originalPath = originalPath,
                     treeUri = null,
                     trashPath = photo.uri.toString(),
-                    authorizationBatchId = authorizationBatchId,
-                    initialStatus = initialStatus
+                    authorization = authorization
                 ).getOrThrow()
             }
-            Result.success(MediaTrashBatchTracking(authorizationBatchId, records))
+            Result.success(MediaTrashBatchTracking(authorization.batchId, records))
         } catch (error: Throwable) {
             val now = System.currentTimeMillis()
             records.forEach { record ->
@@ -2127,99 +2141,103 @@ class SyncRepository(
         operationIds: Set<String>,
         granted: Boolean
     ): SyncMediaTrashResolution = withContext(Dispatchers.IO) {
-        if (operationIds.isEmpty()) return@withContext SyncMediaTrashResolution()
-        val now = System.currentTimeMillis()
-        val confirmed = mutableSetOf<String>()
-        val failed = mutableMapOf<String, String>()
-        val unresolved = mutableMapOf<String, String>()
-        operationIds.forEach { operationId ->
-            val record = trashDao.getByOperationId(operationId)
-            if (record == null) {
-                failed[operationId] = "系统回收记录不存在，无法核验操作结果"
-                return@forEach
+        mediaTrash.resolve(operationIds, granted)
+    }
+
+    internal class MediaTrashRecovery(
+        private val getByOperationId: suspend (String) -> SyncTrashRecordEntity?,
+        private val save: suspend (SyncTrashRecordEntity) -> Unit,
+        private val query: suspend (String) -> Result<MediaTrashState>
+    ) {
+        suspend fun recover(
+            records: List<SyncTrashRecordEntity>,
+            now: Long,
+            loadLogs: suspend () -> List<SyncLogEntity>
+        ) {
+            val pending = records.filter {
+                it.sideValue() == SyncTrashSide.LOCAL_MEDIA &&
+                    it.statusValue() == SyncTrashStatus.PENDING_AUTHORIZATION
             }
-            when (record.statusValue()) {
-                SyncTrashStatus.AVAILABLE -> confirmed += operationId
-                SyncTrashStatus.CANCELLED,
-                SyncTrashStatus.FAILED,
-                SyncTrashStatus.MISSING -> failed[operationId] =
-                    record.lastError ?: "系统回收操作未完成：${record.displayName}"
-                SyncTrashStatus.PENDING_AUTHORIZATION -> {
-                    val uri = runCatching { Uri.parse(record.trashPath.orEmpty()) }.getOrNull()
-                    if (uri == null || uri.toString().isBlank()) {
-                        val message = "系统回收 URI 不存在：${record.displayName}"
-                        failed[operationId] = message
-                        trashDao.upsert(
-                            record.copy(
-                                status = SyncTrashStatus.FAILED.name,
-                                updatedAt = now,
-                                lastError = message
-                            )
-                        )
-                        return@forEach
-                    }
-                    mediaRepository.queryTrashState(uri).fold(
-                        onSuccess = { state ->
-                            when (state) {
-                                MediaTrashState.TRASHED -> {
-                                    confirmed += operationId
-                                    trashDao.upsert(
-                                        record.copy(
-                                            status = SyncTrashStatus.AVAILABLE.name,
-                                            trashedAt = record.trashedAt ?: now,
-                                            updatedAt = now,
-                                            lastError = null
-                                        )
-                                    )
-                                }
-                                MediaTrashState.VISIBLE -> {
-                                    val message = if (granted) {
-                                        "系统返回确认，但照片仍未进入回收站：${record.displayName}"
-                                    } else {
-                                        "用户取消了系统回收站操作：${record.displayName}"
-                                    }
-                                    failed[operationId] = message
-                                    trashDao.upsert(
-                                        record.copy(
-                                            status = if (granted) SyncTrashStatus.FAILED.name else SyncTrashStatus.CANCELLED.name,
-                                            updatedAt = now,
-                                            lastError = message
-                                        )
-                                    )
-                                }
-                                MediaTrashState.MISSING -> {
-                                    val message = "照片已不存在，无法确认系统回收状态：${record.displayName}"
-                                    failed[operationId] = message
-                                    trashDao.upsert(
-                                        record.copy(
-                                            status = SyncTrashStatus.MISSING.name,
-                                            updatedAt = now,
-                                            lastError = message
-                                        )
-                                    )
-                                }
-                            }
-                        },
-                        onFailure = { error ->
+            if (pending.isEmpty()) return
+            // observeLogs includes all logs referenced by pending rows, even beyond its history limit.
+            val actionable = loadLogs().filter { it.hasPendingMediaAuthorization() }
+                .mapTo(mutableSetOf()) { it.id }
+            val interrupted = pending.filter { it.logId == null || it.logId !in actionable }
+                .mapTo(mutableSetOf()) { it.operationId }
+            if (interrupted.isNotEmpty()) resolve(interrupted, granted = null, now = now)
+        }
+
+        suspend fun resolve(
+            operationIds: Set<String>,
+            granted: Boolean?,
+            now: Long = System.currentTimeMillis()
+        ): SyncMediaTrashResolution {
+            val confirmed = mutableSetOf<String>()
+            val failed = mutableMapOf<String, String>()
+            val unresolved = mutableMapOf<String, String>()
+            operationIds.forEach { operationId ->
+                val record = getByOperationId(operationId)
+                if (record == null) {
+                    failed[operationId] = "系统回收记录不存在，无法核验操作结果"
+                    return@forEach
+                }
+                when (record.statusValue()) {
+                    SyncTrashStatus.AVAILABLE -> confirmed += operationId
+                    SyncTrashStatus.CANCELLED,
+                    SyncTrashStatus.FAILED,
+                    SyncTrashStatus.MISSING -> failed[operationId] =
+                        record.lastError ?: "系统回收操作未完成：${record.displayName}"
+                    SyncTrashStatus.PENDING_AUTHORIZATION -> {
+                        val path = record.trashPath
+                        if (path.isNullOrBlank()) {
+                            val message = "系统回收 URI 不存在：${record.displayName}"
+                            failed[operationId] = message
+                            save(record.copy(status = SyncTrashStatus.FAILED.name, updatedAt = now, lastError = message))
+                            return@forEach
+                        }
+                        val state = query(path).getOrElse { error ->
+                            if (error is CancellationException) throw error
                             val message = "无法核验系统回收状态：${error.message ?: record.displayName}"
                             unresolved[operationId] = message
-                            trashDao.upsert(
-                                record.copy(
-                                    updatedAt = now,
-                                    lastError = message
-                                )
-                            )
+                            save(record.copy(updatedAt = now, lastError = message))
+                            return@forEach
                         }
-                    )
+                        val status = when (state) {
+                            MediaTrashState.TRASHED -> {
+                                confirmed += operationId
+                                SyncTrashStatus.AVAILABLE
+                            }
+                            MediaTrashState.VISIBLE -> {
+                                failed[operationId] = when (granted) {
+                                    true -> "系统返回确认，但照片仍未进入回收站：${record.displayName}"
+                                    false -> "用户取消了系统回收站操作：${record.displayName}"
+                                    null -> "上次同步中断，照片仍可见，已取消回收登记：${record.displayName}"
+                                }
+                                if (granted == true) SyncTrashStatus.FAILED else SyncTrashStatus.CANCELLED
+                            }
+                            MediaTrashState.MISSING -> {
+                                failed[operationId] = "照片已不存在，无法确认系统回收状态：${record.displayName}"
+                                SyncTrashStatus.MISSING
+                            }
+                        }
+                        save(
+                            record.copy(
+                                status = status.name,
+                                trashedAt = if (state == MediaTrashState.TRASHED) record.trashedAt ?: now else record.trashedAt,
+                                updatedAt = now,
+                                lastError = failed[operationId]
+                            )
+                        )
+                    }
+                    else -> unresolved[operationId] = "回收操作状态尚未稳定：${record.displayName}"
                 }
-                else -> unresolved[operationId] = "回收操作状态尚未稳定：${record.displayName}"
             }
+            return SyncMediaTrashResolution(
+                confirmedOperationIds = confirmed,
+                failedOperationMessages = failed,
+                unresolvedOperationMessages = unresolved
+            )
         }
-        SyncMediaTrashResolution(
-            confirmedOperationIds = confirmed,
-            failedOperationMessages = failed,
-            unresolvedOperationMessages = unresolved
-        )
     }
 
     suspend fun restoreTrashRecord(
@@ -2477,6 +2495,7 @@ class SyncRepository(
         staleAfterMillis: Long = 10L * 60L * 1_000L
     ) {
         val records = activeTrashRecords.first()
+        mediaTrash.recover(records, now) { logs.first() }
         mediaRestores.recover(records, now, staleAfterMillis)
         records
             .filter { record ->
@@ -2775,6 +2794,7 @@ class SyncRepository(
     }
 
     private suspend fun logSyncResult(
+        logId: String,
         rules: List<SyncRule>,
         status: SyncRunStatus,
         summary: SyncPlanSummary,
@@ -2782,8 +2802,7 @@ class SyncRepository(
         errors: List<String>,
         operationResults: List<SyncOperationResult> = emptyList()
     ) {
-        val logId = UUID.randomUUID().toString()
-        logDao.insert(
+        logWriter.write(
             SyncLogEntity(
                 id = logId,
                 accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.firstOrNull()?.accountId else null,
@@ -2803,23 +2822,37 @@ class SyncRepository(
                     operationResults = operationResults
                 ),
                 createdAt = System.currentTimeMillis()
-            )
+            ),
+            operationResults
         )
-        val details = operationResults.toLogDetailEntities(logId)
-        if (details.isNotEmpty()) {
-            logDao.insertDetails(details)
-        }
-        val trashOperationIds = operationResults
-            .asSequence()
-            .filter {
-                it.operation.type == SyncOperationType.TRASH_LOCAL ||
-                    it.operation.type == SyncOperationType.TRASH_REMOTE
+    }
+
+    internal class SyncLogWriter(
+        private val insert: suspend (SyncLogEntity) -> Unit,
+        private val insertDetails: suspend (List<SyncLogDetailEntity>) -> Unit,
+        private val attachLog: suspend (String, List<String>, Long) -> Int
+    ) {
+        suspend fun write(log: SyncLogEntity, operationResults: List<SyncOperationResult>) {
+            val logId = log.id
+            insert(log)
+            val details = operationResults.toLogDetailEntities(logId)
+            if (details.isNotEmpty()) {
+                insertDetails(details)
             }
-            .map { it.operation.id }
-            .distinct()
-            .toList()
-        if (trashOperationIds.isNotEmpty()) {
-            trashDao.attachLog(logId, trashOperationIds, System.currentTimeMillis())
+            val trashOperationIds = operationResults
+                .asSequence()
+                // Media authorization records already refer to this run. Only other trash needs linking.
+                .filterNot { it.status == SyncOperationStatus.PENDING_AUTHORIZATION }
+                .filter {
+                    it.operation.type == SyncOperationType.TRASH_LOCAL ||
+                        it.operation.type == SyncOperationType.TRASH_REMOTE
+                }
+                .map { it.operation.id }
+                .distinct()
+                .toList()
+            if (trashOperationIds.isNotEmpty()) {
+                attachLog(logId, trashOperationIds, System.currentTimeMillis())
+            }
         }
     }
 
@@ -2829,9 +2862,10 @@ class SyncRepository(
         summary: SyncPlanSummary,
         message: String?,
         errors: List<String>,
-        operationResults: List<SyncOperationResult> = emptyList()
+        operationResults: List<SyncOperationResult> = emptyList(),
+        logId: String = UUID.randomUUID().toString()
     ): String? = try {
-        logSyncResult(rules, status, summary, message, errors, operationResults)
+        logSyncResult(logId, rules, status, summary, message, errors, operationResults)
         null
     } catch (error: Throwable) {
         if (error is CancellationException) throw error
@@ -3028,6 +3062,8 @@ class SyncRepository(
         val pendingTrashRequests = mutableListOf<SyncPendingTrashRequest>()
         val errors = mutableListOf<String>()
         val operationResults = mutableListOf<SyncOperationResult>()
+        // Every media batch stores the final log ID in the same write as its pending status.
+        val logId = UUID.randomUUID().toString()
         val phoneMoveExpectedByTarget = rules
             .filter { it.mode == SyncMode.PHONE_TO_REMOTE_MOVE }
             .groupingBy { it.targetId }
@@ -3069,7 +3105,7 @@ class SyncRepository(
                         remoteTrash += result.remoteTrash
                     }
                     SyncMode.TWO_WAY -> {
-                        val result = syncTwoWay(rule, client, errors, plan, operationResults, conflictPolicies)
+                        val result = syncTwoWay(rule, client, errors, plan, operationResults, conflictPolicies, logId)
                         uploads += result.summary.uploads
                         downloads += result.summary.downloads
                         localTrash += result.summary.localTrash
@@ -3108,7 +3144,7 @@ class SyncRepository(
                 }
             }
             if (!isCancellationRequested(errors)) {
-                val trashResult = applyPhoneMoveLocalTrash(phoneMoveResults, phoneMoveExpectedByTarget, errors, plan, operationResults)
+                val trashResult = applyPhoneMoveLocalTrash(phoneMoveResults, phoneMoveExpectedByTarget, errors, plan, operationResults, logId)
                 localTrash += trashResult.summary.localTrash
                 pendingTrashRequests += trashResult.pendingTrashRequests
             }
@@ -3157,8 +3193,19 @@ class SyncRepository(
             auditBeforeLog.summary,
             auditBeforeLog.message,
             auditBeforeLog.errors,
-            operationResults
+            operationResults,
+            logId
         )
+        // Do not launch a dialog that recovery could mistake for an interrupted registration.
+        if (logError != null && pendingTrashRequests.isNotEmpty()) {
+            val canResume = try {
+                logs.first().any { it.id == logId && it.hasPendingMediaAuthorization() }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                false
+            }
+            if (!canResume) pendingTrashRequests.clear()
+        }
         val audit = SyncRunFinalizer.finalize(
             operationResults = operationResults,
             directErrors = errors,
@@ -3428,7 +3475,8 @@ class SyncRepository(
         expectedByTarget: Map<String, Int>,
         errors: MutableList<String>,
         plan: SyncExecutionPlan,
-        operationResults: MutableList<SyncOperationResult>
+        operationResults: MutableList<SyncOperationResult>,
+        logId: String
     ): SyncStepResult {
         var localTrash = 0
         val pendingTrashRequests = mutableListOf<SyncPendingTrashRequest>()
@@ -3465,7 +3513,7 @@ class SyncRepository(
                     if (isCancellationRequested(errors)) return@forEach
                     val runnablePhotos = batchDecision.runnableItems
                     val tracked = prepareMediaTrashBatch(
-                        rule = targetResults.first().rule,
+                        logId = logId,
                         photos = runnablePhotos,
                         operationsByPhoto = trashOperationsByPhoto
                     ).getOrElse { error ->
@@ -3704,7 +3752,8 @@ class SyncRepository(
         errors: MutableList<String>,
         plan: SyncExecutionPlan,
         operationResults: MutableList<SyncOperationResult>,
-        conflictPolicies: Map<String, SyncConflictPolicy>
+        conflictPolicies: Map<String, SyncConflictPolicy>,
+        logId: String
     ): SyncStepResult {
         val errorsBeforeRule = errors.size
         val previousIndex = SyncSnapshotIndex.build(
@@ -4088,7 +4137,7 @@ class SyncRepository(
                     )
                     val runnableTrashPhotos = batchDecision.runnableItems
                     val tracked = prepareMediaTrashBatch(
-                        rule = rule,
+                        logId = logId,
                         photos = runnableTrashPhotos,
                         operationsByPhoto = trashOperationsByPhoto
                     ).getOrElse { error ->
@@ -4597,6 +4646,9 @@ class SyncRepository(
         createdAt = 0L
     )
 }
+
+private fun SyncLogEntity.hasPendingMediaAuthorization(): Boolean =
+    pendingAuthorization > 0 && !pendingAuthorizationResolved
 
 internal fun SyncTrashRecordEntity.blocksSyncForTrash(): Boolean = when (statusValue()) {
     SyncTrashStatus.MOVING,
