@@ -120,15 +120,19 @@ class SortViewModel(
         if (uiState.value.isApplying || (activeSourceType == sourceType && activeAlbumId == normalizedAlbumId)) return
         activeSourceType = sourceType
         activeAlbumId = normalizedAlbumId
-        load()
+        loadFirstPage()
     }
 
     fun load() {
         if (uiState.value.isApplying) return
         if (uiState.value.pageFailed && nextOffset > 0) {
             fetchPage()
-            return
+        } else {
+            loadFirstPage()
         }
+    }
+
+    private fun loadFirstPage() {
         loadJob?.cancel()
         executionQueue.clear()
         pendingPermissionAction = null
