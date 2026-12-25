@@ -5,6 +5,10 @@ import com.local.slidebox.data.sync.remote.childRemotePath
 import com.local.slidebox.data.sync.remote.normalizeRemotePath
 import java.io.ByteArrayInputStream
 import java.util.UUID
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 object SyncRemoteDirectoryPreflight {
     suspend fun verifyAvailable(
@@ -59,13 +63,19 @@ object SyncRemoteDirectoryPreflight {
         }
 
         val probePath = childRemotePath(target.directoryPath, ".slidebox_probe_${UUID.randomUUID()}.tmp")
-        client.upload(probePath, ByteArrayInputStream(ByteArray(0)), 0L).exceptionOrNull()?.let { error ->
-            return target.toPlanError("远程上传目录不可写：${error.message ?: error::class.java.simpleName}")
+        // Cancellation can discard the result of a successful remote write when returning from IO.
+        // Only the zero-byte probe and its matching cleanup must finish as a single unit.
+        currentCoroutineContext().ensureActive()
+        val result = withContext(NonCancellable) {
+            client.upload(probePath, ByteArrayInputStream(ByteArray(0)), 0L).exceptionOrNull()?.let { error ->
+                return@withContext target.toPlanError("远程上传目录不可写：${error.message ?: error::class.java.simpleName}")
+            }
+            client.delete(probePath).exceptionOrNull()?.let { error ->
+                target.toPlanError("远程上传目录写入探测清理失败：${error.message ?: error::class.java.simpleName}")
+            }
         }
-        client.delete(probePath).exceptionOrNull()?.let { error ->
-            return target.toPlanError("远程上传目录写入探测清理失败：${error.message ?: error::class.java.simpleName}")
-        }
-        return null
+        currentCoroutineContext().ensureActive()
+        return result
     }
 }
 

@@ -20,13 +20,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -35,10 +29,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.foundation.border
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -59,18 +61,21 @@ object LinearColors {
     val Background = Color(0xFFFAFAFA)
     val CardBg = Color.White.copy(alpha = 0.78f)
     val CardBorder = Color.Black.copy(alpha = 0.06f)
-    val HeaderBg = Color(0xFFFAFAFA).copy(alpha = 0.88f)
-    val BottomBarBg = Color(0xFFFAFAFA).copy(alpha = 0.92f)
+    val HeaderBg = Color.White
+    val BottomBarBg = Color.White
     val Divider = Color.Black.copy(alpha = 0.045f)
     val DropdownBg = Color.Black.copy(alpha = 0.04f)
     val BadgeBg = Color.Black.copy(alpha = 0.04f)
     val IconTileBg = Color.Black.copy(alpha = 0.035f)
-    val GridLine = Color.Black.copy(alpha = 0.03f)
+    val GridLine = Color(0xFF171717).copy(alpha = 0.027f)
     val TextMain = Color(0xFF171717)
-    val TextMuted = Color(0xFF737373)
-    val TextPlaceholder = Color(0xFFA3A3A3)
+    val TextMuted = Color(0xFF71717A)
+    val TextPlaceholder = Color(0xFF8E8E93)
+    val AccentText = Color(0xFFC54C08)
+    val SuccessText = Color(0xFF047857)
+    val SoftInk = Color(0xFF3F3F46)
     val Accent = Color(0xFFF97316)
-    val AccentLight = Color(0xFFF97316).copy(alpha = 0.09f)
+    val AccentLight = Color(0xFFF97316).copy(alpha = 0.10f)
     val AccentBorder = Color(0xFFF97316).copy(alpha = 0.28f)
     val AccentSurfaceEnd = Color(0xFFFFF7ED).copy(alpha = 0.90f)
     val Success = Color(0xFF10B981)
@@ -83,52 +88,54 @@ object LinearColors {
     val DangerBorder = Color(0xFFEF4444).copy(alpha = 0.22f)
 }
 
-enum class LinearBottomNavTab { HOME, ALBUMS, MORE }
+enum class LinearBottomNavTab { HOME, ALBUMS, SYNC, SETTINGS }
 
 fun Modifier.linearGridBackground(): Modifier = this
     .background(LinearColors.Background)
-    .drawBehind {
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(LinearColors.AccentLight, Color.Transparent),
-                center = Offset(size.width * 0.5f, 0f),
-                radius = size.width * 0.85f
-            )
+    .drawWithCache {
+        val step = 30.dp.toPx()
+        val line = 1.dp.toPx()
+        val topRight = Offset(size.width * .78f, -size.height * .04f)
+        val topLeft = Offset(size.width * .12f, size.height * .04f)
+        val rightRadius = (size.width * .68f).coerceAtLeast(1f)
+        val leftRadius = (size.width * .70f * .65f).coerceAtLeast(1f)
+        val right = Brush.radialGradient(
+            listOf(LinearColors.Accent.copy(alpha = .115f), LinearColors.Accent.copy(alpha = 0f)),
+            center = topRight, radius = rightRadius
         )
-        val gridSpacingPx = 30.dp.toPx()
-        val strokeWidthPx = 1.dp.toPx()
-        var x = gridSpacingPx
-        while (x < size.width) {
-            drawLine(
-                color = LinearColors.GridLine,
-                start = Offset(x, 0f),
-                end = Offset(x, size.height),
-                strokeWidth = strokeWidthPx
-            )
-            x += gridSpacingPx
-        }
-        var y = gridSpacingPx
-        while (y < size.height) {
-            drawLine(
-                color = LinearColors.GridLine,
-                start = Offset(0f, y),
-                end = Offset(size.width, y),
-                strokeWidth = strokeWidthPx
-            )
-            y += gridSpacingPx
+        val peach = Color(0xFFFB923C)
+        val left = Brush.radialGradient(
+            listOf(peach.copy(alpha = .055f), peach.copy(alpha = 0f)),
+            center = topLeft, radius = leftRadius
+        )
+        val rightScale = 300.dp.toPx() * .68f / rightRadius
+        val leftScale = 220.dp.toPx() * .65f / leftRadius
+        onDrawBehind {
+            var x = line / 2
+            while (x < size.width) {
+                drawLine(LinearColors.GridLine, Offset(x, 0f), Offset(x, size.height), line)
+                x += step
+            }
+            var y = line / 2
+            while (y < size.height) {
+                drawLine(LinearColors.GridLine, Offset(0f, y), Offset(size.width, y), line)
+                y += step
+            }
+            scale(1f, leftScale, topLeft) { drawCircle(left, leftRadius, topLeft) }
+            scale(1f, rightScale, topRight) { drawCircle(right, rightRadius, topRight) }
         }
     }
 
 @Composable
-fun LightSystemBarsEffect() {
+fun LightSystemBarsEffect(light: Boolean = true, lightNavigation: Boolean = light) {
     val view = LocalView.current
-    DisposableEffect(view) {
+    DisposableEffect(view, light, lightNavigation) {
         val window = view.context.findActivity()?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
         val previousLightStatusBars = controller?.isAppearanceLightStatusBars
         val previousLightNavBars = controller?.isAppearanceLightNavigationBars
-        controller?.isAppearanceLightStatusBars = true
-        controller?.isAppearanceLightNavigationBars = true
+        controller?.isAppearanceLightStatusBars = light
+        controller?.isAppearanceLightNavigationBars = lightNavigation
         onDispose {
             if (previousLightStatusBars != null) {
                 controller.isAppearanceLightStatusBars = previousLightStatusBars
@@ -150,7 +157,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 fun LinearIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    size: Dp = 34.dp,
+    size: Dp = 42.dp,
     enabled: Boolean = true,
     borderColor: Color = LinearColors.CardBorder,
     contentColor: Color = LinearColors.TextMuted,
@@ -170,74 +177,6 @@ fun LinearIconButton(
     ) {
         Box(contentAlignment = Alignment.Center) {
             content()
-        }
-    }
-}
-
-@Composable
-fun LinearGlassHeader(
-    title: String,
-    modifier: Modifier = Modifier,
-    actions: @Composable RowScope.() -> Unit = {}
-) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(LinearColors.HeaderBg)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = title,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = (-0.4).sp,
-                color = LinearColors.TextMain
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                content = actions
-            )
-        }
-        HorizontalDivider(thickness = 1.dp, color = LinearColors.CardBorder)
-    }
-}
-
-@Composable
-fun LinearSectionHeader(
-    title: String,
-    meta: String? = null,
-    modifier: Modifier = Modifier
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = title,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.2.sp,
-            color = LinearColors.TextMuted
-        )
-        if (!meta.isNullOrBlank()) {
-            Text(
-                text = meta,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                letterSpacing = (-0.2).sp,
-                color = LinearColors.TextPlaceholder
-            )
         }
     }
 }
@@ -266,73 +205,32 @@ fun LinearGroupedCard(
 }
 
 @Composable
-fun LinearCountBadge(
-    count: Int,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .widthIn(min = 42.dp)
-            .clip(RoundedCornerShape(999.dp))
-            .background(LinearColors.BadgeBg)
-            .padding(horizontal = 9.dp, vertical = 3.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = formatCount(count),
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            fontFamily = FontFamily.Monospace,
-            letterSpacing = (-0.2).sp,
-            color = LinearColors.TextMuted,
-            textAlign = TextAlign.Center
-        )
-    }
-}
-
-@Composable
 fun LinearBottomNavBar(
     selectedTab: LinearBottomNavTab,
-    onSelectHome: () -> Unit,
-    onSelectAlbums: () -> Unit,
-    onSelectMore: () -> Unit,
+    onSelect: (LinearBottomNavTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(LinearColors.BottomBarBg)
-            .navigationBarsPadding()
+    val shape = RoundedCornerShape(22.dp)
+    Row(
+        modifier = modifier.navigationBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp)
+            .fillMaxWidth().heightIn(min = 56.dp)
+            .shadow(8.dp, shape, ambientColor = Color(0x53171717), spotColor = Color(0x68171717))
+            .background(Color.White.copy(alpha = .92f), shape)
+            .border(1.dp, Color(0x14171717), shape)
+            .padding(horizontal = 6.dp)
+            .selectableGroup(),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        HorizontalDivider(thickness = 1.dp, color = LinearColors.CardBorder)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
-            horizontalArrangement = Arrangement.SpaceAround,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            LinearNavItem(
-                label = "整理",
-                icon = Icons.Rounded.Home,
-                selected = selectedTab == LinearBottomNavTab.HOME,
-                onClick = onSelectHome,
-                modifier = Modifier.weight(1f)
-            )
-            LinearNavItem(
-                label = "相册",
-                icon = Icons.Rounded.PhotoLibrary,
-                selected = selectedTab == LinearBottomNavTab.ALBUMS,
-                onClick = onSelectAlbums,
-                modifier = Modifier.weight(1f)
-            )
-            LinearNavItem(
-                label = "更多",
-                icon = Icons.Rounded.MoreHoriz,
-                selected = selectedTab == LinearBottomNavTab.MORE,
-                onClick = onSelectMore,
-                modifier = Modifier.weight(1f)
-            )
+        LinearBottomNavTab.entries.forEach { tab ->
+            val selected = selectedTab == tab
+            val (title, icon) = when (tab) {
+                LinearBottomNavTab.HOME -> "整理" to if (selected) SlideIcons.HomeOn else SlideIcons.Home
+                LinearBottomNavTab.ALBUMS -> "相册" to if (selected) SlideIcons.AlbumsOn else SlideIcons.Albums
+                LinearBottomNavTab.SYNC -> "同步" to SlideIcons.Sync
+                LinearBottomNavTab.SETTINGS -> "设置" to if (selected) SlideIcons.SettingsOn else SlideIcons.Settings
+            }
+            LinearNavItem(title, icon, selected, { if (!selected) onSelect(tab) }, Modifier.weight(1f))
         }
     }
 }
@@ -346,41 +244,29 @@ private fun LinearNavItem(
     modifier: Modifier = Modifier
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val tint = if (selected) LinearColors.Accent else LinearColors.TextMuted
-
+    val pressed by interactionSource.collectIsPressedAsState()
+    val tint = if (selected || pressed) LinearColors.AccentText else LinearColors.TextPlaceholder
     Column(
         modifier = modifier
-            .clickable(
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .selectable(
+                selected = selected,
                 interactionSource = interactionSource,
                 indication = null,
+                role = Role.Tab,
                 onClick = onClick
             )
-            .padding(vertical = 8.dp),
+            .background(if (pressed || selected) LinearColors.AccentLight else Color.Transparent),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            modifier = Modifier.size(21.dp),
-            tint = tint
-        )
-        Spacer(Modifier.height(3.dp))
-        Text(
-            text = label,
-            fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = tint
-        )
-        Spacer(Modifier.height(4.dp))
-        Box(
-            modifier = Modifier
-                .width(16.dp)
-                .height(3.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(if (selected) LinearColors.Accent else Color.Transparent)
-        )
+        Icon(icon, contentDescription = null, modifier = Modifier.size(19.dp), tint = tint)
+        Spacer(Modifier.height(2.dp))
+        Text(label, fontSize = 10.5.sp, lineHeight = 15.sp,
+            fontWeight = if (selected) FontWeight(650) else FontWeight.Medium, color = tint)
     }
 }
 
-fun formatCount(count: Int): String = NumberFormat.getIntegerInstance(Locale.US).format(count)
+fun formatCount(count: Int): String =
+    if (count in 0..999) count.toString() else NumberFormat.getIntegerInstance(Locale.US).format(count)

@@ -352,7 +352,7 @@ class SyncRetryPlannerTest {
         val upload = operation("a_local_conflict_123.jpg", SyncOperationType.UPLOAD_LOCAL_TO_REMOTE)
         val retryPlan = SyncRetryPlan(
             operations = listOf(upload),
-            warnings = listOf("a.jpg 的冲突副本状态需要重新预览后处理，已阻止直接重试")
+            warnings = listOf("a.jpg 的冲突副本状态需要重新检查规则后处理，已阻止直接重试")
         )
 
         val finalization = SyncRetryRunFinalizer.finalize(
@@ -362,7 +362,7 @@ class SyncRetryPlannerTest {
         )
 
         assertEquals(SyncRunStatus.FAILED, finalization.audit.status)
-        assertEquals("a.jpg 的冲突副本状态需要重新预览后处理，已阻止直接重试", finalization.audit.message)
+        assertEquals("a.jpg 的冲突副本状态需要重新检查规则后处理，已阻止直接重试", finalization.audit.message)
         assertEquals(1, finalization.audit.summary.uploads)
         assertEquals(listOf(upload.id), finalization.operationResults.map { it.operation.id })
         assertEquals(listOf(SyncOperationStatus.SUCCESS), finalization.operationResults.map { it.status })
@@ -468,7 +468,7 @@ class SyncRetryPlannerTest {
 
         assertTrue(retryPlan.operations.isEmpty())
         assertTrue(retryPlan.verificationRequirements.isEmpty())
-        assertEquals(listOf("a.jpg 的源端回收因同步取消未执行，请重新预览后再同步"), retryPlan.warnings)
+        assertEquals(listOf("a.jpg 的源端回收因同步取消未执行，请检查后再同步"), retryPlan.warnings)
     }
 
     @Test
@@ -490,7 +490,7 @@ class SyncRetryPlannerTest {
 
         assertEquals(listOf(upload.id), retryPlan.operations.map { it.id })
         assertTrue(retryPlan.verificationRequirements.isEmpty())
-        assertEquals(listOf("a.jpg 的源端回收因同步取消未执行，请重新预览后再同步"), retryPlan.warnings)
+        assertEquals(listOf("a.jpg 的源端回收因同步取消未执行，请检查后再同步"), retryPlan.warnings)
     }
 
     @Test
@@ -555,7 +555,7 @@ class SyncRetryPlannerTest {
 
         assertTrue(retryPlan.operations.isEmpty())
         assertTrue(retryPlan.verificationRequirements.isEmpty())
-        assertEquals(listOf("a.jpg 的冲突副本状态需要重新预览后处理，已阻止直接重试"), retryPlan.warnings)
+        assertEquals(listOf("a.jpg 的冲突副本状态需要重新检查规则后处理，已阻止直接重试"), retryPlan.warnings)
     }
 
     @Test
@@ -574,7 +574,7 @@ class SyncRetryPlannerTest {
 
         assertEquals(listOf(conflictUpload.id), retryPlan.operations.map { it.id })
         assertTrue(retryPlan.verificationRequirements.isEmpty())
-        assertEquals(listOf("a.jpg 的冲突副本状态需要重新预览后处理，已阻止直接重试"), retryPlan.warnings)
+        assertEquals(listOf("a.jpg 的冲突副本状态需要重新检查规则后处理，已阻止直接重试"), retryPlan.warnings)
     }
 
     @Test
@@ -758,7 +758,7 @@ class SyncRetryPlannerTest {
 
         assertTrue(retryPlan.operations.isEmpty())
         assertTrue(retryPlan.verificationRequirements.isEmpty())
-        assertEquals(listOf("a.jpg 的前置操作不存在，重试前需要重新预览"), retryPlan.warnings)
+        assertEquals(listOf("a.jpg 的前置操作不存在，重试前需要重新检查规则"), retryPlan.warnings)
     }
 
     @Test

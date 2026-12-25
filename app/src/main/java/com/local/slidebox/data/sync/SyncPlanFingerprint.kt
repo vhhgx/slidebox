@@ -22,6 +22,12 @@ object SyncPlanFingerprint {
             .sorted()
         val canonical = buildList {
             addAll(operationLines)
+            // Bind the reviewed identities, never the number or names of deferred additions.
+            for ((ruleId, album) in plan.reviewedAlbums.toSortedMap()) {
+                for ((name, id) in album.idsByName.toSortedMap()) {
+                    add("media:$ruleId\u0000$id\u0000$name")
+                }
+            }
             add("warnings:${plan.warnings.sorted().joinToString("\u0002")}")
             add("errors:${plan.errors.map { it.format() }.sorted().joinToString("\u0002")}")
             add("modes:${ruleModeLines.joinToString("\u0002")}")
@@ -42,6 +48,10 @@ object SyncPlanFingerprint {
         destinationPath.orEmpty(),
         displayName,
         size.toString(),
-        sourceModifiedAt?.toString().orEmpty()
+        sourceModifiedAt?.toString().orEmpty(),
+        destinationSize?.toString().orEmpty(),
+        destinationModifiedAt?.toString().orEmpty(),
+        conflictPath.orEmpty(),
+        replacedAlbumKey.orEmpty()
     ).joinToString("\u0000")
 }

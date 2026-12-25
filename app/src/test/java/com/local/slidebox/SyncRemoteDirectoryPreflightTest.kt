@@ -12,9 +12,12 @@ import com.local.slidebox.data.sync.remote.RemoteFileEntry
 import com.local.slidebox.data.sync.remote.normalizeRemotePath
 import java.io.ByteArrayInputStream
 import java.io.InputStream
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SyncRemoteDirectoryPreflightTest {
@@ -72,6 +75,35 @@ class SyncRemoteDirectoryPreflightTest {
         assertNull(error)
         assertEquals(listOf("/Camera"), client.ensuredDirectories)
         assertEquals(emptyMap<String, ByteArray>(), client.files)
+    }
+
+    @Test
+    fun cancellationWhileProbeWriteIsReturningStillDeletesOnlyThatProbe() = runTest {
+        val written = CompletableDeferred<Unit>()
+        val response = CompletableDeferred<Unit>()
+        val client = FakeDirectoryPreflightRemoteFileClient(afterWrite = {
+            written.complete(Unit)
+            response.await()
+        })
+        val existing = "/Camera/already-there.jpg"
+        client.files[existing] = byteArrayOf(7)
+        val target = SyncRemoteDirectoryPreflight.requiredWriteDirectories(
+            listOf(uploadOperation("/Camera/a.jpg"))
+        ).single()
+        var continued = false
+        val preview = launch {
+            SyncRemoteDirectoryPreflight.verifyWritable(client, target)
+            continued = true
+        }
+        written.await()
+        assertEquals(2, client.files.size)
+        preview.cancel()
+        response.complete(Unit)
+        preview.join()
+
+        assertTrue(preview.isCancelled)
+        assertTrue(!continued)
+        assertEquals(setOf(existing), client.files.keys)
     }
 
     @Test
@@ -143,7 +175,8 @@ class SyncRemoteDirectoryPreflightTest {
 private class FakeDirectoryPreflightRemoteFileClient(
     private val failEnsure: Boolean = false,
     private val failUpload: Boolean = false,
-    private val failDelete: Boolean = false
+    private val failDelete: Boolean = false,
+    private val afterWrite: suspend () -> Unit = {}
 ) : RemoteFileClient {
     val ensuredDirectories = mutableListOf<String>()
     val files = mutableMapOf<String, ByteArray>()
@@ -155,6 +188,7 @@ private class FakeDirectoryPreflightRemoteFileClient(
     override suspend fun upload(path: String, input: InputStream, size: Long): Result<Unit> = runCatching {
         if (failUpload) error("write denied")
         files[normalizeRemotePath(path)] = input.readBytes()
+        afterWrite()
     }
 
     override suspend fun download(path: String): Result<InputStream> = Result.success(ByteArrayInputStream(ByteArray(0)))

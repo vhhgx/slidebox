@@ -31,10 +31,17 @@ class LocalTreeFileClient(
 
     fun openInput(entry: LocalTreeFileEntry): InputStream? = context.contentResolver.openInputStream(entry.uri)
 
-    fun writeFile(relativePath: String, input: InputStream): Boolean =
-        writeFile(relativePath, input, allowTrashPath = false)
+    fun writeFile(relativePath: String, input: InputStream, expectedSize: Long? = null): Boolean =
+        writeFile(relativePath, input, allowTrashPath = false, expectedSize = expectedSize)
 
-    private fun writeFile(relativePath: String, input: InputStream, allowTrashPath: Boolean): Boolean {
+    internal fun writePlannedFile(path: String, input: InputStream, expectedSize: Long,
+                                  oldSize: Long?, oldModified: Long?): Boolean =
+        writeFile(path, input, allowTrashPath = false, expectedSize = expectedSize, createOnly = oldSize == null,
+            previousSize = oldSize, previousModified = oldModified)
+
+    private fun writeFile(relativePath: String, input: InputStream, allowTrashPath: Boolean,
+                          expectedSize: Long? = null, createOnly: Boolean = false,
+                          previousSize: Long? = null, previousModified: Long? = null): Boolean {
         val rootFile = root ?: return false
         val normalized = SyncPathRules.normalizeRelativePath(relativePath)
         if (normalized.isBlank()) return false
@@ -46,10 +53,13 @@ class LocalTreeFileClient(
         if (fileName.isBlank()) return false
         val parent = ensureDirectory(rootFile, parentPath) ?: return false
         val existing = parent.findFile(fileName)
-        if (existing?.isDirectory == true) return false
+        if ((createOnly && existing != null) || existing?.isDirectory == true) return false
+        fun destinationChanged() = previousSize != null && (existing == null ||
+            existing.length() != previousSize || existing.lastModified() != previousModified)
+        if (destinationChanged()) return false
         if (existing == null) {
             val created = parent.createFile("application/octet-stream", fileName) ?: return false
-            return if (writeToFile(created, input)) {
+            return if (created.name == fileName && writeToFile(created, input) && (expectedSize == null || created.length() == expectedSize)) {
                 true
             } else {
                 created.delete()
@@ -59,13 +69,13 @@ class LocalTreeFileClient(
 
         val tempName = uniqueSiblingName(parent, "$fileName.slidebox_tmp")
         val temp = parent.createFile("application/octet-stream", tempName) ?: return false
-        if (!writeToFile(temp, input)) {
+        if (!writeToFile(temp, input) || (expectedSize != null && temp.length() != expectedSize)) {
             temp.delete()
             return false
         }
 
         val backupName = uniqueSiblingName(parent, "$fileName.slidebox_backup")
-        if (!existing.renameTo(backupName)) {
+        if (destinationChanged() || !existing.renameTo(backupName)) {
             temp.delete()
             return false
         }
@@ -80,23 +90,34 @@ class LocalTreeFileClient(
 
     fun writeNewFile(relativePath: String, input: InputStream): String? {
         val targetPath = SyncPathRules.uniquePath(relativePath) { exists(it) }
-        return if (writeFile(targetPath, input)) targetPath else null
+        return if (writeFile(targetPath, input, allowTrashPath = false, createOnly = true)) targetPath else null
+    }
+
+    fun contentHash(path: String): String? = findFile(path)?.let { file ->
+        context.contentResolver.openInputStream(file.uri)?.use(SyncContentHasher::sha256)
     }
 
     fun moveToTrash(entry: LocalTreeFileEntry): Boolean {
         return moveToTrashTracked(entry).isSuccess
     }
 
-    fun moveToTrashTracked(entry: LocalTreeFileEntry): Result<LocalTrashMoveResult> {
+    fun moveToTrashTracked(entry: LocalTreeFileEntry, expectedHash: String? = null): Result<LocalTrashMoveResult> {
         localVisibleFilePathSafetyError(entry.relativePath)?.let { message ->
             return Result.failure(IllegalArgumentException(message))
         }
         return runCatching {
             val originalPath = SyncPathRules.normalizeRelativePath(entry.relativePath)
+            val current = findFile(originalPath)?.toEntry(originalPath)
+            check(current == entry) { "回收源文件已变化：$originalPath" }
             val input = openInput(entry) ?: error("无法读取本地回收源文件：$originalPath")
             val trashPath = SyncPathRules.uniquePath(".slidebox_trash/$originalPath") { exists(it) }
-            val copied = input.use { writeFile(trashPath, it, allowTrashPath = true) }
+            val copied = input.use { writeFile(trashPath, it, allowTrashPath = true, expectedSize = entry.size, createOnly = true) }
             if (!copied) error("无法复制到本地回收站：$originalPath")
+            val hash = contentHash(trashPath)
+            if (hash == null || (expectedHash != null && hash != expectedHash) || hash != contentHash(originalPath) || findFile(originalPath)?.toEntry(originalPath) != entry) {
+                deleteFileAtPath(trashPath)
+                error("回收副本与源文件不一致，已保留源文件")
+            }
             finalizeLocalTrashCopy(
                 deleteSource = {
                     runCatching {
@@ -105,7 +126,7 @@ class LocalTreeFileClient(
                 },
                 cleanupTrashCopy = { deleteFileAtPath(trashPath) }
             ).getOrThrow()
-            LocalTrashMoveResult(originalPath = originalPath, trashPath = trashPath)
+            LocalTrashMoveResult(originalPath, trashPath, entry.size, hash)
         }
     }
 
@@ -180,7 +201,8 @@ class LocalTreeFileClient(
                 trashPath = normalizedTrashPath,
                 status = TrashRestoreStatus.RESTORED,
                 restoredPath = restoredPath,
-                replacedTrashPath = replaced?.trashPath
+                replacedTrashPath = replaced?.trashPath,
+                replacement = replaced
             )
         }
     }
@@ -197,6 +219,7 @@ class LocalTreeFileClient(
             val file = findFile(normalized) ?: error("本地回收文件不存在：$normalized")
             if (file.isDirectory) error("本地回收路径是目录，不能按文件清理：$normalized")
             expectation?.let { expected ->
+                expected.verifyHash { checkNotNull(contentHash(normalized)) }
                 trashFileIdentityError(
                     actualSize = file.length(),
                     actualModifiedAt = file.lastModified().takeIf { it > 0L },
@@ -424,14 +447,17 @@ data class LocalTreeFileEntry(
 
 data class LocalTrashMoveResult(
     val originalPath: String,
-    val trashPath: String
+    val trashPath: String,
+    val size: Long,
+    val hash: String
 )
 
 data class LocalTrashRestoreResult(
     val trashPath: String,
     val status: TrashRestoreStatus,
     val restoredPath: String? = null,
-    val replacedTrashPath: String? = null
+    val replacedTrashPath: String? = null,
+    val replacement: LocalTrashMoveResult? = null
 )
 
 fun localTrashFilePathSafetyError(path: String): String? {

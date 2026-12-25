@@ -11,5 +11,6 @@ class RemoteClientFactory : RemoteClientProvider {
     override fun create(account: SyncAccount): RemoteFileClient = when (account.protocol) {
         SyncProtocol.SMB -> SmbRemoteFileClient(account)
         SyncProtocol.FTP -> FtpRemoteFileClient(account)
+        SyncProtocol.WEBDAV -> WebDavRemoteFileClient(account)
     }
 }

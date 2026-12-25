@@ -2,7 +2,9 @@ package com.local.slidebox.data.sync
 
 import android.app.PendingIntent
 
-enum class SyncProtocol { SMB, FTP }
+enum class SyncProtocol(val label: String, val defaultPort: Int) {
+    SMB("SMB", 445), WEBDAV("WebDAV", 443), FTP("FTP", 21)
+}
 
 enum class SyncTargetType { ALBUM, LOCAL_DIRECTORY }
 
@@ -70,6 +72,7 @@ enum class SyncRunStatus {
     PLANNING,
     RUNNING,
     AWAITING_DELETION_APPROVAL,
+    ORIGINALS_KEPT,
     COMPLETED,
     FAILED
 }
@@ -136,8 +139,19 @@ data class SyncRule(
     val mode: SyncMode,
     val conflictPolicy: SyncConflictPolicy = SyncConflictPolicy.KEEP_BOTH,
     val enabled: Boolean,
-    val lastSyncAt: Long?
-)
+    val lastSyncAt: Long?,
+    val options: SyncRuleOptions = SyncRuleOptions()
+) {
+    val displayName: String get() = options.name.ifBlank { targetName }
+    val active: Boolean get() = enabled && !options.archived && !options.invalid
+
+    fun toDraft() = SyncRuleDraft(
+        accountId = accountId,
+        target = SyncTarget(targetId, targetType, targetName, albumId, localRelativePath, localTreeUri, 0L),
+        remotePath = remotePath, mode = mode, conflictPolicy = conflictPolicy, enabled = enabled,
+        id = id, options = options
+    )
+}
 
 data class SyncFileState(
     val id: String,
@@ -170,7 +184,9 @@ data class SyncRuleDraft(
     val remotePath: String,
     val mode: SyncMode,
     val conflictPolicy: SyncConflictPolicy = SyncConflictPolicy.KEEP_BOTH,
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val id: String? = null,
+    val options: SyncRuleOptions = SyncRuleOptions()
 )
 
 data class SyncConnectionTestResult(
@@ -242,7 +258,11 @@ data class SyncPreview(
     val conflictItems: List<SyncConflictItem> = emptyList(),
     val deletionItems: List<SyncDeletionItem> = emptyList(),
     val planFingerprint: String = "",
-    val deletionGuard: SyncDeletionGuardDecision = SyncDeletionGuardDecision.NONE
+    val operations: List<SyncOperation> = emptyList(),
+    val skippedFiles: List<SyncSkipItem> = emptyList(),
+    val deletionGuard: SyncDeletionGuardDecision = SyncDeletionGuardDecision.NONE,
+    val screenshotsToReview: Int = 0,
+    val reviewedAlbums: Map<String, ReviewedAlbum> = emptyMap()
 )
 
 data class SyncRunResult(
@@ -257,7 +277,11 @@ data class SyncRunResult(
     val pendingTrashRequests: List<SyncPendingTrashRequest> = emptyList(),
     val operationResults: List<SyncOperationResult> = emptyList(),
     val retryPlan: SyncRetryPlan? = null,
-    val deletionGuard: SyncDeletionGuardDecision = SyncDeletionGuardDecision.NONE
+    val deletionGuard: SyncDeletionGuardDecision = SyncDeletionGuardDecision.NONE,
+    val screenshotsToReview: Int = 0,
+    val deferredPhotos: Int = 0,
+    val recheckRuleIds: Set<String> = emptySet(),
+    val logId: String? = null
 )
 
 data class SyncPendingTrashRequest(

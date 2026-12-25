@@ -1,15 +1,12 @@
 package com.local.slidebox.ui.component
 
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.local.slidebox.data.albumNameError
 import com.local.slidebox.data.model.AlbumItem
 
 @Composable
@@ -18,35 +15,20 @@ fun CreateAlbumDialog(
     onDismiss: () -> Unit,
     onCreate: (String) -> Unit
 ) {
-    var name by remember { mutableStateOf("") }
+    var name by rememberSaveable { mutableStateOf("") }
     val trimmed = name.trim()
-    val error = when {
-        trimmed.isEmpty() -> null
-        trimmed.any { it in setOf('/', '\\', ':', '*', '?', '"', '<', '>', '|') } -> "不能包含路径特殊字符"
-        existingAlbums.any { it.name.equals(trimmed, ignoreCase = true) } -> "相册已存在"
-        else -> null
+    val error = remember(trimmed, existingAlbums) { albumNameError(trimmed, existingAlbums) }
+    SlideSheet("新建相册", onDismiss, dock = {
+        SlideButton("取消", primary = false, onClick = onDismiss)
+        SlideButton("创建", Modifier.weight(1f), enabled = error == null, icon = SlideIcons.FolderPlus) {
+            onCreate(trimmed)
+            onDismiss()
+        }
+    }) {
+        SlideLabel("相册名称")
+        SlideField(name, "输入相册名称", description = "相册名称") { name = it }
+        Spacer(Modifier.height(12.dp))
+        if (trimmed.isNotBlank() && error != null) SlideNotice(error, true)
+        else SlideNotice("新相册默认常驻。第一次移入照片时，会在 Pictures 目录下创建文件夹。")
     }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("新建相册") },
-        text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("相册名称") },
-                isError = error != null,
-                supportingText = { if (error != null) Text(error) }
-            )
-        },
-        confirmButton = {
-            Button(
-                enabled = trimmed.isNotEmpty() && error == null,
-                onClick = {
-                    onCreate(trimmed)
-                    onDismiss()
-                }
-            ) { Text("创建") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
-    )
 }

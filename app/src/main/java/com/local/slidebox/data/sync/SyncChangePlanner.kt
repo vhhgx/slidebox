@@ -16,11 +16,14 @@ object SyncChangePlanner {
         remoteSize: Long,
         remoteModifiedAt: Long,
         oldSize: Long?,
-        oldModifiedAt: Long?
+        oldModifiedAt: Long?,
+        oldRemoteModifiedAt: Long? = oldModifiedAt
     ): SyncChangeDecision {
         val hasSnapshot = oldSize != null && oldModifiedAt != null
+        // Pre-v9 snapshots lack a trustworthy remote baseline.
+        if (hasSnapshot && oldRemoteModifiedAt == null) return SyncChangeDecision.DOWNLOAD_CONFLICT_COPY
         val localChanged = hasSnapshot && hasChanged(localSize, localModifiedAt, oldSize, oldModifiedAt)
-        val remoteChanged = hasSnapshot && hasChanged(remoteSize, remoteModifiedAt, oldSize, oldModifiedAt)
+        val remoteChanged = hasSnapshot && hasChanged(remoteSize, remoteModifiedAt, oldSize, checkNotNull(oldRemoteModifiedAt))
         return when {
             localChanged && remoteChanged -> SyncChangeDecision.DOWNLOAD_CONFLICT_COPY
             localChanged && !remoteChanged -> SyncChangeDecision.UPLOAD_LOCAL

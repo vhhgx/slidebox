@@ -12,6 +12,58 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SyncRemoteFileScannerTest {
+    @Test fun outboundChecksOnlyDistinctCandidatePathsAndNeverWalksTheArchive() = runTest {
+        val store = FakeScannerRemoteFileClient(mapOf("/Screenshots" to List(7216) { file("/Screenshots/old-$it.jpg") }))
+        val lookups = mutableListOf<List<String>>()
+        val remote = object : RemoteFileClient by store {
+            override suspend fun fileEntries(paths: List<String>): Result<List<RemoteFileEntry>> {
+                lookups += paths
+                return Result.success(paths.filter { it.endsWith("/old-4.jpg") }.map { file(it) })
+            }
+        }
+        assertTrue(SyncRemoteFileScanner.destinations(remote, "/Screenshots", emptyList()).isEmpty())
+        assertTrue(lookups.isEmpty())
+        val paths = listOf("/Screenshots/new.jpg", "/Screenshots/new.jpg", "/Screenshots/old-4.jpg")
+        val seen = SyncRemoteFileScanner.destinations(remote, "/Screenshots", paths)
+        assertEquals(listOf(paths.distinct()), lookups)
+        assertEquals(listOf(file("/Screenshots/old-4.jpg")), seen)
+        assertTrue(store.listCalls.isEmpty())
+        lookups.clear()
+        val many = List(137) { "/Screenshots/date/$it.jpg" }
+        SyncRemoteFileScanner.destinations(remote, "/Screenshots", many)
+        assertEquals(many, lookups.flatten())
+        assertEquals(listOf(64, 64, 9), lookups.map { it.size })
+    }
+
+    @Test fun lookupFailureAmbiguityOrUnsafeResponseCannotBecomeAnEmptyDestination() = runTest {
+        val store = FakeScannerRemoteFileClient(emptyMap())
+        val requested = "/Camera/one.jpg"
+        var response: Result<List<RemoteFileEntry>> = Result.failure(java.io.IOException("offline"))
+        val client = object : RemoteFileClient by store {
+            override suspend fun fileEntries(paths: List<String>) = response
+        }
+        suspend fun rejected(path: String) = runCatching {
+            SyncRemoteFileScanner.destinations(client, "/Camera", listOf(path))
+        }.isFailure
+        assertTrue(rejected(requested))
+        for (items in listOf(listOf(file("/Camera/other.jpg")), listOf(file(requested), file(requested)),
+                listOf(directory(requested)), listOf(file(requested).copy(size = -1)))) {
+            response = Result.success(items)
+            assertTrue(rejected(requested))
+        }
+        response = Result.success(emptyList())
+        for (path in listOf("/CameraOther/a.jpg", "/Camera/../x", "/Camera/.slidebox_trash/a", "/Camera")) {
+            assertTrue(rejected(path))
+        }
+        assertTrue(store.listCalls.isEmpty())
+    }
+
+    @Test fun rootIsActuallyListed() = runTest {
+        val client = FakeScannerRemoteFileClient(mapOf("/" to listOf(file("/a.jpg"))))
+        assertEquals(listOf("/a.jpg"), SyncRemoteFileScanner.listFiles(client, "/").getOrThrow().map { it.path })
+        assertEquals(listOf("/"), client.listCalls)
+    }
+
     @Test
     fun listsNestedFilesUnderRoot() = runTest {
         val client = FakeScannerRemoteFileClient(

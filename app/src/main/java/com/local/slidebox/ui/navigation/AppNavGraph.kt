@@ -1,6 +1,35 @@
 package com.local.slidebox.ui.navigation
 
 import android.app.PendingIntent
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.windowInsetsBottomHeight
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.runtime.remember
+import com.local.slidebox.ui.component.LinearBottomNavBar
+import com.local.slidebox.ui.component.linearGridBackground
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import com.local.slidebox.ui.component.LightSystemBarsEffect
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import com.local.slidebox.ui.screen.ScreenshotScreen
+import com.local.slidebox.ui.screen.ScreenshotDraft
+import com.local.slidebox.data.screenshots.ScreenshotStore
 import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -14,9 +43,11 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.local.slidebox.LocalAppContainer
 import com.local.slidebox.data.model.PhotoSourceType
+import com.local.slidebox.data.model.AlbumItem
 import com.local.slidebox.ui.screen.AlbumScreen
 import com.local.slidebox.ui.screen.HomeScreen
-import com.local.slidebox.ui.screen.SettingsScreen
+import com.local.slidebox.ui.component.LinearBottomNavTab
+import com.local.slidebox.ui.screen.AlbumViewerScreen
 import com.local.slidebox.ui.screen.SortScreen
 import com.local.slidebox.ui.screen.SyncSettingsScreen
 import com.local.slidebox.viewmodel.AlbumViewModel
@@ -35,62 +66,182 @@ fun AppNavGraph(
     requestPermission: ((Boolean) -> Unit) -> Unit,
     openSettings: () -> Unit,
     launchScopedStorageRequest: (PendingIntent, (Boolean) -> Unit) -> Unit,
+    screenshotRequestId: Long = 0L,
     syncSettingsRequestId: Long = 0L
 ) {
+    LightSystemBarsEffect()
     val navController = rememberNavController()
+    val selectedTab = rememberSaveable { mutableStateOf(LinearBottomNavTab.HOME) }
+    var shortcutAlbum by remember { mutableStateOf<AlbumItem?>(null) }
     val app = LocalAppContainer.current
+    val albumChanges by app.mediaRepository.albumChanges.collectAsState()
     val hasPermission = photoReadAccess == PhotoReadAccess.FULL
 
+    var screenshotDraft by remember { mutableStateOf<ScreenshotDraft?>(null) }
+    var screenshotOpen by rememberSaveable { mutableStateOf(false) }
+    fun openScreenshotSheet() {
+        selectedTab.value = LinearBottomNavTab.SETTINGS
+        screenshotDraft = ScreenshotDraft(ScreenshotStore(app).current())
+        screenshotOpen = true
+    }
+    LaunchedEffect(screenshotRequestId) {
+        if (screenshotRequestId > 0) {
+            selectedTab.value = LinearBottomNavTab.SETTINGS
+            navController.popBackStack(Routes.HOME, inclusive = false)
+            openScreenshotSheet()
+        }
+    }
     LaunchedEffect(syncSettingsRequestId) {
         if (syncSettingsRequestId > 0L) {
-            navController.navigate(Routes.SYNC_SETTINGS) { launchSingleTop = true }
+            selectedTab.value = LinearBottomNavTab.SYNC
+            navController.popBackStack(Routes.HOME, inclusive = false)
         }
     }
 
-    NavHost(navController = navController, startDestination = Routes.HOME) {
+    @Composable
+    fun SyncPage(
+        vm: SyncSettingsViewModel,
+        active: Boolean,
+        settingsPage: Boolean = false,
+        accountsOnly: Boolean = false,
+        onSubpage: (Boolean) -> Unit = {}
+    ) {
+        val state by vm.uiState.collectAsState()
+        LaunchedEffect(active) {
+            if (active) vm.onPageOpened()
+        }
+        SyncSettingsScreen(
+            vm = vm, state = state, active = active, settingsPage = settingsPage, accountsOnly = accountsOnly,
+            photoReadAccess = photoReadAccess, onSubpage = onSubpage,
+            onScopedStorageRequest = launchScopedStorageRequest,
+            onOpenScreenshots = ::openScreenshotSheet,
+            onRequestPermission = { requestPermission { } },
+            onOpenSettings = openSettings,
+            onBack = { navController.popBackStack() },
+            shortcutAlbum = if (settingsPage || accountsOnly) null else shortcutAlbum,
+            onShortcutConsumed = { shortcutAlbum = null },
+            onSafety = {
+                if (accountsOnly) navController.popBackStack(Routes.HOME, inclusive = false)
+                selectedTab.value = LinearBottomNavTab.SETTINGS
+            }
+        )
+    }
+
+    NavHost(
+        navController = navController, startDestination = Routes.HOME,
+        enterTransition = { EnterTransition.None }, exitTransition = { ExitTransition.None }
+    ) {
         composable(Routes.HOME) {
-            val vm: HomeViewModel = viewModel(
-                factory = HomeViewModelFactory(app.mediaRepository, app.albumRepository)
-            )
-            val state by vm.uiState.collectAsState()
-            LaunchedEffect(hasPermission) { vm.refresh(hasPermission) }
-            HomeScreen(
-                state = state,
-                hasPartialPhotoAccess = photoReadAccess == PhotoReadAccess.PARTIAL,
-                onRefresh = { vm.refresh(state.hasPermission) },
-                onRequestPermission = { requestPermission { granted -> vm.refresh(granted) } },
-                onOpenSettings = openSettings,
-                onOpenSort = { source, albumId -> navController.navigate(sortRoute(source, albumId)) },
-                onOpenAlbums = { navController.navigate(Routes.ALBUMS) },
-                onOpenMore = { navController.navigate(Routes.SETTINGS) }
-            )
+            val tab = selectedTab.value
+            val albumsActive = tab == LinearBottomNavTab.ALBUMS
+            val syncActive = tab == LinearBottomNavTab.SYNC
+            val settingsActive = tab == LinearBottomNavTab.SETTINGS
+            var subpage by remember(tab) { mutableStateOf(false) }
+            var albumsReady by remember { mutableStateOf(false) }
+            var syncReady by remember { mutableStateOf(false) }
+            var settingsReady by remember { mutableStateOf(false) }
+
+            BackHandler(enabled = tab != LinearBottomNavTab.HOME) {
+                selectedTab.value = LinearBottomNavTab.HOME
+            }
+            val homeList = rememberLazyListState()
+            LaunchedEffect(tab, hasPermission) {
+                when (tab) {
+                    LinearBottomNavTab.HOME -> {
+                        // Stagger first composition. Scrolling or changing pages cancels outstanding work.
+                        snapshotFlow { homeList.isScrollInProgress }.collectLatest { scrolling ->
+                            if (scrolling) return@collectLatest
+                            if (hasPermission && !albumsReady) {
+                                delay(700)
+                                albumsReady = true
+                            }
+                            if (!syncReady) {
+                                delay(600)
+                                syncReady = true
+                            }
+                            if (!settingsReady) {
+                                delay(600)
+                                settingsReady = true
+                            }
+                        }
+                    }
+                    LinearBottomNavTab.ALBUMS -> albumsReady = true
+                    LinearBottomNavTab.SYNC -> syncReady = true
+                    LinearBottomNavTab.SETTINGS -> settingsReady = true
+                }
+            }
+            // Only detail screens use the back stack. Keep the same tab bar attached during a tap.
+            Column(Modifier.fillMaxSize().linearGridBackground()) {
+                Box(Modifier.weight(1f).consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))) {
+                    TabLayer(tab == LinearBottomNavTab.HOME) {
+                        val vm: HomeViewModel = viewModel(
+                            factory = HomeViewModelFactory(app.mediaRepository, app.albumRepository)
+                        )
+                        val state by vm.uiState.collectAsState()
+                        LaunchedEffect(hasPermission, albumChanges) { vm.refresh(hasPermission) }
+                        HomeScreen(
+                            state = state,
+                            listState = homeList,
+                            hasPartialPhotoAccess = photoReadAccess == PhotoReadAccess.PARTIAL,
+                            onRefresh = app.mediaRepository::invalidateAlbums,
+                            onRequestPermission = { requestPermission { granted -> vm.refresh(granted) } },
+                            onOpenSettings = openSettings,
+                            onOpenSort = { source, albumId -> navController.navigate(sortRoute(source, albumId)) },
+                        )
+                    }
+                    if (albumsReady || albumsActive) TabLayer(albumsActive) {
+                        val vm: AlbumViewModel = viewModel(factory = AlbumViewModelFactory(app.mediaRepository, app.albumRepository))
+                        val state by vm.uiState.collectAsState()
+                        LaunchedEffect(photoReadAccess, albumChanges) { vm.refresh(hasPermission) }
+                        AlbumScreen(
+                            active = albumsActive,
+                            state = state,
+                            hasPermission = hasPermission,
+                            onRequestPermission = { requestPermission { } },
+                            onRefresh = app.mediaRepository::invalidateAlbums,
+                            onOpenAlbum = { album ->
+                                navController.navigate("viewer/${Uri.encode(album.id)}?title=${Uri.encode(album.name)}")
+                            },
+                            onOpenSync = { album ->
+                                shortcutAlbum = album
+                                selectedTab.value = LinearBottomNavTab.SYNC
+                            },
+                            onToggleResident = vm::toggleResident,
+                            onTogglePin = vm::togglePin,
+                            onSort = { navController.navigate(sortRoute(PhotoSourceType.ALBUM, it.id)) }
+                        )
+                    }
+                    if (syncReady || settingsReady || syncActive || settingsActive) {
+                        val vm: SyncSettingsViewModel = viewModel(
+                            factory = SyncSettingsViewModelFactory(app.syncRepository, app.mediaRepository, app.albumRepository)
+                        )
+                        LaunchedEffect(photoReadAccess, albumChanges) { vm.refreshAlbums(hasPermission) }
+                        if (syncReady || syncActive) TabLayer(syncActive) {
+                            SyncPage(vm, active = syncActive, onSubpage = { subpage = it })
+                        }
+                        if (settingsReady || settingsActive) TabLayer(settingsActive) {
+                            SyncPage(vm, active = settingsActive, settingsPage = true, onSubpage = { subpage = it })
+                        }
+                    }
+                }
+                if (subpage) androidx.compose.foundation.layout.Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
+                else LinearBottomNavBar(tab, onSelect = { selectedTab.value = it })
+                if (settingsActive && screenshotOpen) {
+                    val draft = screenshotDraft ?: remember { ScreenshotDraft(ScreenshotStore(app).current()) }
+                    ScreenshotScreen(draft, hasPermission, { requestPermission { } }, openSettings,
+                        back = { screenshotOpen = false; screenshotDraft = null },
+                        openAccounts = { screenshotDraft = draft; navController.navigate(Routes.ACCOUNTS) })
+                }
+            }
         }
 
-        composable(Routes.ALBUMS) {
-            val vm: AlbumViewModel = viewModel(factory = AlbumViewModelFactory(app.mediaRepository, app.syncRepository))
-            val state by vm.uiState.collectAsState()
-            LaunchedEffect(Unit) { vm.refresh() }
-            LaunchedEffect(state.lastSyncResult?.pendingTrashIntent) {
-                val pending = state.lastSyncResult?.pendingTrashIntent ?: return@LaunchedEffect
-                launchScopedStorageRequest(pending) { granted -> vm.onTrashRequestResult(granted) }
-            }
-            AlbumScreen(
-                state = state,
-                onRefresh = vm::refresh,
-                onOpenHome = { navController.navigate(Routes.HOME) { popUpTo(Routes.HOME) { inclusive = true } } },
-                onOpenMore = { navController.navigate(Routes.SETTINGS) },
-                onOpenAlbum = { album -> navController.navigate(sortRoute(PhotoSourceType.ALBUM, album.id)) },
-                onOpenSyncSettings = { navController.navigate(Routes.SYNC_SETTINGS) },
-                onOpenSyncChooser = vm::openSyncChooser,
-                onDismissSyncChooser = vm::dismissSyncChooser,
-                onPreviewSyncAlbum = vm::previewSelectedAlbumSync,
-                onConfirmSyncAlbum = vm::syncSelectedAlbum,
-                onSetConflictPolicy = vm::setConflictPolicy,
-                onCancelSync = vm::cancelSync,
-                onPrepareRetryPlan = vm::prepareRetryPlan,
-                onClearSyncPreview = vm::clearSyncPreview,
-                onClearSyncResult = vm::clearSyncResult,
-                onClearError = vm::clearError
+        composable("viewer/{albumId}?title={title}") { entry ->
+            val id = requireNotNull(entry.arguments?.getString("albumId"))
+            AlbumViewerScreen(
+                albumId = id,
+                title = entry.arguments?.getString("title").orEmpty(),
+                onBack = { navController.popBackStack() },
+                onSort = { navController.navigate(sortRoute(PhotoSourceType.ALBUM, id)) }
             )
         }
 
@@ -102,7 +253,7 @@ fun AppNavGraph(
             )
         ) { entry ->
             val source = PhotoSourceType.fromRoute(entry.arguments?.getString("sourceType"))
-            val albumId = entry.arguments?.getString("albumId")?.let(Uri::decode)
+            val albumId = entry.arguments?.getString("albumId")
             val vm: SortViewModel = viewModel(
                 key = "sort-${source.name}-$albumId",
                 factory = SortViewModelFactory(app.mediaRepository, app.albumRepository, app.sortHistoryRepository, source, albumId)
@@ -123,81 +274,41 @@ fun AppNavGraph(
                 onScopedStorageResult = vm::onScopedStorageResult,
                 onConfirmPendingActions = vm::confirmPendingActions,
                 onUndoLastQueuedAction = vm::undoLastQueuedAction,
-                onRestoreQueuedDelete = vm::restoreQueuedDelete,
                 onRestoreQueuedDeletes = vm::restoreQueuedDeletes,
                 onKeepQueuedDeletes = vm::keepQueuedDeletes,
                 onDiscardPendingActions = vm::discardPendingActions
             )
         }
 
-        composable(Routes.SETTINGS) {
-            SettingsScreen(
-                photoReadAccess = photoReadAccess,
-                onBack = { navController.popBackStack() },
-                onRequestPermission = { requestPermission { } },
-                onOpenSettings = openSettings,
-                onOpenSyncSettings = { navController.navigate(Routes.SYNC_SETTINGS) }
-            )
-        }
-
-        composable(Routes.SYNC_SETTINGS) {
+        composable(Routes.ACCOUNTS) { entry ->
+            val owner = remember(entry) { navController.getBackStackEntry(Routes.HOME) }
             val vm: SyncSettingsViewModel = viewModel(
-                factory = SyncSettingsViewModelFactory(app.syncRepository, app.mediaRepository)
+                viewModelStoreOwner = owner,
+                factory = SyncSettingsViewModelFactory(app.syncRepository, app.mediaRepository, app.albumRepository)
             )
-            val state by vm.uiState.collectAsState()
-            LaunchedEffect(state.lastSyncResult?.pendingTrashIntent) {
-                val pending = state.lastSyncResult?.pendingTrashIntent ?: return@LaunchedEffect
-                launchScopedStorageRequest(pending) { granted -> vm.onTrashRequestResult(granted) }
-            }
-            LaunchedEffect(state.pendingTrashRestoreIntent) {
-                val pending = state.pendingTrashRestoreIntent ?: return@LaunchedEffect
-                launchScopedStorageRequest(pending) { granted -> vm.onTrashRestoreRequestResult(granted) }
-            }
-            SyncSettingsScreen(
-                state = state,
-                onBack = { navController.popBackStack() },
-                onRefreshAlbums = vm::refreshAlbums,
-                onTestAccount = vm::testAccount,
-                onSaveAccount = vm::saveAccount,
-                onDeleteAccount = vm::deleteAccount,
-                onSaveRule = vm::saveRule,
-                onSetRulesEnabled = vm::setRulesEnabled,
-                onDeleteRule = vm::deleteRule,
-                onAddDirectory = vm::addDirectoryTarget,
-                onDirectoryPermissionFailure = vm::reportDirectoryPermissionFailure,
-                onOpenSyncChooser = vm::openSyncChooser,
-                onDismissSyncChooser = vm::dismissSyncChooser,
-                onPreviewSyncTarget = vm::previewSelectedTargetSync,
-                onConfirmSyncTarget = vm::syncSelectedTarget,
-                onSetConflictPolicy = vm::setConflictPolicy,
-                onCancelSync = vm::cancelSync,
-                onPrepareRetryPlan = vm::prepareRetryPlan,
-                onPrepareRetryPlanFromLog = vm::prepareRetryPlanFromLog,
-                onOpenSyncLogDetails = vm::openSyncLogDetails,
-                onResumePendingAuthorization = vm::resumePendingAuthorization,
-                onClearSyncLogDetails = vm::clearSyncLogDetails,
-                onClearSyncPreview = vm::clearSyncPreview,
-                onClearSyncResult = vm::clearSyncResult,
-                onSetBackgroundTwoWaySyncEnabled = vm::setBackgroundTwoWaySyncEnabled,
-                onSetSyncScheduleSettings = vm::setSyncScheduleSettings,
-                onSetSyncSafetySettings = vm::setSyncSafetySettings,
-                onReviewAllTwoWayRules = vm::previewAllTwoWayRules,
-                onRestoreTrashRecord = vm::restoreTrashRecord,
-                onPurgeTrashRecord = vm::purgeTrashRecord,
-                onCleanupExpiredTrash = vm::cleanupExpiredTrash,
-                onClearMessages = vm::clearMessages
-            )
+            SyncPage(vm, active = true, accountsOnly = true)
         }
     }
 }
 
 private object Routes {
     const val HOME = "home"
-    const val ALBUMS = "albums"
-    const val SETTINGS = "settings"
-    const val SYNC_SETTINGS = "sync_settings"
+    const val ACCOUNTS = "manage_accounts"
     const val SORT = "sort/{sourceType}?albumId={albumId}"
 }
 
 private fun sortRoute(sourceType: PhotoSourceType, albumId: String?): String =
     "sort/${sourceType.name}?albumId=${Uri.encode(albumId.orEmpty())}"
+
+// Moving the inactive layer outside the viewport retains the display list and scroll state.
+// Remove its accessibility subtree so screen readers only expose the visible tab.
+@Composable
+private fun TabLayer(visible: Boolean, content: @Composable () -> Unit) {
+    val semantics = if (visible) Modifier else Modifier.clearAndSetSemantics { }
+    Box(
+        Modifier.fillMaxSize().then(semantics).graphicsLayer {
+            translationX = if (visible) 0f else size.width + 1f
+            clip = true
+        }
+    ) { content() }
+}

@@ -104,6 +104,8 @@ object SyncScheduler {
 
     private fun enqueuePeriodic(context: Context, settings: SyncScheduleSettings) {
         val request = PeriodicWorkRequestBuilder<SyncWorker>(settings.interval.minutes.toLong(), TimeUnit.MINUTES)
+            // setEnabled separately schedules the first pass. Avoid two runs on activation.
+            .setInitialDelay(settings.interval.minutes.toLong(), TimeUnit.MINUTES)
             .setConstraints(buildConstraints(settings))
             .setBackoffCriteria(
                 androidx.work.BackoffPolicy.EXPONENTIAL,

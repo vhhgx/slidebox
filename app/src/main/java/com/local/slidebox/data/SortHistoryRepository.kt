@@ -14,6 +14,10 @@ class SortHistoryRepository(
         dao.insert(action.toEntity())
     }
 
+    suspend fun recordBatch(actions: List<SortAction>) {
+        dao.insertAll(actions.map { it.toEntity() })
+    }
+
     fun recentActions(limit: Int = 100): Flow<List<SortAction>> =
         dao.recent(limit).map { rows -> rows.map { it.toModel() } }
 }

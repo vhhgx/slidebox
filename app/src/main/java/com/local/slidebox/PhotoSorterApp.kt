@@ -26,6 +26,9 @@ class PhotoSorterApp : Application(), ImageLoaderFactory {
     lateinit var sortHistoryRepository: SortHistoryRepository
         private set
 
+    // One user-started transfer at a time. Never persist or replay a destructive request.
+    internal var activeTransfer: com.local.slidebox.data.sync.ManualSync? = null
+
     lateinit var syncRepository: SyncRepository
         private set
 
@@ -39,11 +42,12 @@ class PhotoSorterApp : Application(), ImageLoaderFactory {
                 AppDatabase.MIGRATION_4_5,
                 AppDatabase.MIGRATION_5_6,
                 AppDatabase.MIGRATION_6_7,
-                AppDatabase.MIGRATION_7_8
+                AppDatabase.MIGRATION_7_8,
+                AppDatabase.MIGRATION_8_9,
+                AppDatabase.MIGRATION_9_10
             )
             .build()
-        mediaRepository = MediaRepository(this)
-        albumRepository = AlbumRepository(this)
+        mediaRepository = MediaRepository(this).also { it.observeAlbumChanges() }
         sortHistoryRepository = SortHistoryRepository(database.sortActionDao())
         syncRepository = SyncRepository(
             context = this,
@@ -53,9 +57,12 @@ class PhotoSorterApp : Application(), ImageLoaderFactory {
             ruleDao = database.syncRuleDao(),
             fileStateDao = database.syncFileStateDao(),
             logDao = database.syncLogDao(),
-            trashDao = database.syncTrashDao()
+            trashDao = database.syncTrashDao(),
+            screenshotDao = database.screenshots()
         )
+        albumRepository = AlbumRepository(this, syncRepository.rules)
         SyncTrashCleanupScheduler.schedule(this)
+        com.local.slidebox.data.sync.RuleScheduler.observe(this)
     }
 
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)

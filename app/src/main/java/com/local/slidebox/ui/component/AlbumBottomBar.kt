@@ -15,9 +15,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.local.slidebox.data.duplicateAlbumLabels
 import com.local.slidebox.data.model.AlbumItem
 
 private val AlbumCardBg = Color.White.copy(alpha = 0.78f)
@@ -47,23 +45,25 @@ fun AlbumBottomBar(
     modifier: Modifier = Modifier,
     highlightedAlbumId: String? = null
 ) {
+    val labels = remember(albums) { albums.duplicateAlbumLabels() }
     LazyRow(
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        items(albums, key = { it.id }) { album ->
-            AlbumTransferItem(
-                name = album.name,
-                isActive = album.id == highlightedAlbumId,
-                onClick = { onAlbumClick(album) }
-            )
-        }
         item(key = "create_new_album") {
             AlbumTransferItem(
                 name = "新相册",
                 isAdd = true,
                 onClick = onCreateAlbumClick
+            )
+        }
+        items(albums, key = { it.id }) { album ->
+            AlbumTransferItem(
+                name = labels[album.id] ?: album.name,
+                album = album,
+                isActive = album.id == highlightedAlbumId,
+                onClick = { onAlbumClick(album) }
             )
         }
     }
@@ -72,6 +72,7 @@ fun AlbumBottomBar(
 @Composable
 private fun AlbumTransferItem(
     name: String,
+    album: AlbumItem? = null,
     isAdd: Boolean = false,
     isActive: Boolean = false,
     onClick: () -> Unit
@@ -81,7 +82,7 @@ private fun AlbumTransferItem(
 
     Column(
         modifier = Modifier
-            .widthIn(min = 56.dp, max = 72.dp)
+            .widthIn(min = 56.dp, max = if (album != null && name != album.name) 138.dp else 72.dp)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -110,8 +111,8 @@ private fun AlbumTransferItem(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = if (isAdd) Icons.Rounded.Add else Icons.Rounded.FileDownload,
+            if (album != null) AlbumThumbnail(album, Modifier.size(46.dp), 13.dp) else Icon(
+                imageVector = SlideIcons.Plus,
                 contentDescription = name,
                 modifier = Modifier.size(20.dp),
                 tint = when {

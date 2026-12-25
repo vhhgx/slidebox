@@ -10,10 +10,7 @@ object SyncRuleCommitPolicy {
         if (cancelled) return false
         if (rule.mode == SyncMode.TWO_WAY) return false
         val requiredOperations = requiredOperationsForRule(rule, plan)
-        if (requiredOperations.isEmpty()) return true
-        return requiredOperations.all { operation ->
-            operationResults.hasSuccessfulResultFor(operation)
-        }
+        return operationResults.completedAll(requiredOperations)
     }
 
     fun canCommitTwoWayRule(
@@ -25,10 +22,7 @@ object SyncRuleCommitPolicy {
         if (cancelled) return false
         if (rule.mode != SyncMode.TWO_WAY) return false
         val requiredOperations = plan.operations.filter { it.ruleId == rule.id }
-        if (requiredOperations.isEmpty()) return true
-        return requiredOperations.all { operation ->
-            operationResults.hasSuccessfulResultFor(operation)
-        }
+        return operationResults.completedAll(requiredOperations)
     }
 
     fun canWriteTwoWaySnapshot(
@@ -42,16 +36,16 @@ object SyncRuleCommitPolicy {
         val requiredOperations = plan.operations.filter {
             it.ruleId == rule.id && it.type != SyncOperationType.WRITE_SNAPSHOT
         }
-        if (requiredOperations.isEmpty()) return true
-        return requiredOperations.all { operation ->
-            operationResults.hasSuccessfulResultFor(operation)
-        }
+        return operationResults.completedAll(requiredOperations)
     }
 
-    private fun List<SyncOperationResult>.hasSuccessfulResultFor(operation: SyncOperation): Boolean =
-        any { result ->
-            result.operation == operation && result.status == SyncOperationStatus.SUCCESS
-        }
+    private fun List<SyncOperationResult>.completedAll(required: List<SyncOperation>): Boolean {
+        if (required.isEmpty()) return true
+        // Match the entire operation, including destination and prerequisites, once per result.
+        val completed = asSequence().filter { it.status == SyncOperationStatus.SUCCESS }
+            .mapTo(hashSetOf()) { it.operation }
+        return completed.containsAll(required)
+    }
 
     private fun requiredOperationsForRule(rule: SyncRule, plan: SyncExecutionPlan): List<SyncOperation> =
         when (rule.mode) {

@@ -8,11 +8,14 @@ data class SyncTrashPermissionUpdate(
 data class SyncMediaTrashResolution(
     val confirmedOperationIds: Set<String> = emptySet(),
     val failedOperationMessages: Map<String, String> = emptyMap(),
-    val unresolvedOperationMessages: Map<String, String> = emptyMap()
+    val unresolvedOperationMessages: Map<String, String> = emptyMap(),
+    // A declined prompt alone is insufficient. Only include originals still visible in MediaStore.
+    val keptOperationIds: Set<String> = emptySet()
 )
 
 object SyncTrashPermissionResultHandler {
     private const val CONFIRMED_MESSAGE = "系统回收站请求已确认，请重新同步以刷新快照"
+    internal const val KEPT_MESSAGE = "已取消回收，手机原图已保留"
     private const val CANCELLED_MESSAGE = "回收站操作已取消，源端未标记为已回收"
 
     fun apply(
@@ -98,85 +101,91 @@ object SyncTrashPermissionResultHandler {
         result: SyncRunResult,
         resolution: SyncMediaTrashResolution
     ): SyncTrashPermissionUpdate {
-        val selectedIds = resolution.confirmedOperationIds +
-            resolution.failedOperationMessages.keys +
-            resolution.unresolvedOperationMessages.keys
-        if (selectedIds.isEmpty()) {
-            val error = "没有可核验的系统回收操作"
-            return SyncTrashPermissionUpdate(result.copy(message = error), error)
-        }
-        val selectedResults = result.operationResults.filter { operationResult ->
-            operationResult.isPendingTrashAuthorization() &&
-                operationResult.operation.id in selectedIds
-        }
-        val updatedOperationResults = result.operationResults.map { operationResult ->
-            if (!operationResult.isPendingTrashAuthorization()) return@map operationResult
-            val operationId = operationResult.operation.id
-            when {
-                operationId in resolution.confirmedOperationIds -> operationResult.copy(
-                    status = SyncOperationStatus.SUCCESS,
-                    message = "已核验照片位于系统回收站"
+        val requested = result.pendingTrashRequests.firstOrNull()
+        val pending = result.operationResults.filter { it.isPendingTrashAuthorization() }
+        val scope = requested?.operationIds ?: pending.mapTo(mutableSetOf()) { it.operation.id }
+        val selected = pending.filter { it.operation.id in scope }
+        val resolved = resolution.confirmedOperationIds + resolution.keptOperationIds +
+            resolution.failedOperationMessages.keys + resolution.unresolvedOperationMessages.keys
+        // An Android intent is single-use. Never immediately replay a declined or unverifiable
+        // request. The log can build a new prompt later for the items that are still pending.
+        val remainingRequests = result.pendingTrashRequests.drop(1)
+        val selectedIds = selected.mapTo(mutableSetOf()) { it.operation.id }
+        val updated = result.operationResults.map { item ->
+            val id = item.operation.id
+            if (id !in selectedIds || !item.isPendingTrashAuthorization()) return@map item
+            when (id) {
+                in resolution.confirmedOperationIds -> item.copy(
+                    status = SyncOperationStatus.SUCCESS, message = "已核验照片位于系统回收站"
                 )
-                operationId in resolution.failedOperationMessages -> operationResult.copy(
-                    status = SyncOperationStatus.FAILED,
-                    message = resolution.failedOperationMessages.getValue(operationId)
+                in resolution.keptOperationIds -> item.copy(
+                    status = SyncOperationStatus.CANCELLED, message = KEPT_MESSAGE
                 )
-                operationId in resolution.unresolvedOperationMessages -> operationResult.copy(
-                    message = resolution.unresolvedOperationMessages.getValue(operationId)
+                in resolution.failedOperationMessages -> item.copy(
+                    status = SyncOperationStatus.FAILED, message = resolution.failedOperationMessages.getValue(id)
                 )
-                else -> operationResult
+                else -> item.copy(
+                    message = resolution.unresolvedOperationMessages[id] ?: "暂时无法核验原图，请在同步记录中继续检查"
+                )
             }
         }
-        val settledIds = resolution.confirmedOperationIds + resolution.failedOperationMessages.keys
-        val updatedRequests = result.pendingTrashRequests.mapNotNull { request ->
-            val remainingIds = request.operationIds - settledIds
-            if (remainingIds.isEmpty()) null else request.copy(operationIds = remainingIds)
+        val confirmed = selectedIds.count { it in resolution.confirmedOperationIds }
+        val settled = selectedIds.count {
+            it in resolution.confirmedOperationIds || it in resolution.keptOperationIds || it in resolution.failedOperationMessages
         }
-        val pendingErrorTexts = selectedResults
-            .flatMap { it.pendingAuthorizationErrorTexts() }
-            .toSet()
-        val nonPendingErrors = result.errors.filterNot { error ->
-            error == result.message ||
-                error in pendingErrorTexts ||
-                pendingErrorTexts.any { pendingError -> pendingError.endsWith("：$error") }
-        }
-        val resolutionErrors = (
-            resolution.failedOperationMessages.values +
-                resolution.unresolvedOperationMessages.values
-            ).distinct()
-        val remainingPendingCount = if (updatedRequests.isNotEmpty()) {
-            updatedRequests.sumOf { it.count }
-        } else {
-            updatedOperationResults.count { it.isPendingTrashAuthorization() }
-        }
-        val settledCount = selectedResults.count { it.operation.id in settledIds }
-        val updatedSummary = result.summary.copy(
-            localTrash = result.summary.localTrash + selectedResults.count {
-                it.operation.id in resolution.confirmedOperationIds
-            },
-            pendingAuthorization = (result.summary.pendingAuthorization - settledCount).coerceAtLeast(0)
+        val remaining = maxOf(updated.count { it.isPendingTrashAuthorization() }, result.pendingTrashCount - settled)
+        val summary = result.summary.copy(
+            localTrash = result.summary.localTrash + confirmed,
+            pendingAuthorization = (result.summary.pendingAuthorization - settled).coerceAtLeast(remaining)
         )
+        val pendingMessages = selected.flatMap { it.pendingAuthorizationErrorTexts() }.toSet()
+        val errors = buildList {
+            if (selected.isEmpty() || !resolved.containsAll(selectedIds) || !selectedIds.containsAll(scope)) {
+                add("部分原图无法核验，请在同步记录中继续检查")
+            }
+            addAll(resolution.failedOperationMessages.filterKeys { it in selectedIds }.values)
+            addAll(resolution.unresolvedOperationMessages.filterKeys { it in selectedIds }.values)
+            addAll(result.errors.filterNot { it in pendingMessages })
+        }.distinct()
+        val kept = updated.count {
+            it.operation.type == SyncOperationType.TRASH_LOCAL && it.status == SyncOperationStatus.CANCELLED &&
+                it.message == KEPT_MESSAGE
+        }
+        val clean = remaining == 0 && summary.pendingAuthorization == 0 && errors.isEmpty() &&
+            result.message != "同步已取消" && updated.all {
+                it.status == SyncOperationStatus.SUCCESS ||
+                    (it.status == SyncOperationStatus.SKIPPED && it.operation.type == SyncOperationType.WRITE_SNAPSHOT) ||
+                    (it.status == SyncOperationStatus.CANCELLED && it.operation.type == SyncOperationType.TRASH_LOCAL &&
+                        it.message == KEPT_MESSAGE)
+            }
+        val status = when {
+            !clean -> SyncRunStatus.FAILED
+            kept > 0 -> SyncRunStatus.ORIGINALS_KEPT
+            else -> SyncRunStatus.COMPLETED
+        }
+        val failures = updated.failureCount()
         val message = when {
-            remainingPendingCount > 0 -> "系统回收状态尚未全部确认，还有 $remainingPendingCount 个文件待处理"
-            resolution.failedOperationMessages.isNotEmpty() -> "系统回收状态已核验，部分文件未完成回收"
-            else -> CONFIRMED_MESSAGE
+            remainingRequests.isNotEmpty() -> "还有 $remaining 个文件等待系统回收确认"
+            remaining > 0 -> "仍有 $remaining 个文件待核验，请在同步记录中继续检查"
+            failures != null -> failures.summary(summary.uploads, summary.downloads, summary.localTrash + summary.remoteTrash) +
+                " · " + failures.hint
+            !clean -> errors.firstOrNull() ?: "已核验系统回收状态，部分操作未完成"
+            kept > 0 -> "已取消回收，$kept 张手机原图已保留"
+            else -> "已核验 ${summary.localTrash} 张照片进入系统回收站"
         }
         return SyncTrashPermissionUpdate(
             result = result.copy(
-                summary = updatedSummary,
+                status = status,
+                summary = summary,
                 message = message,
-                errors = (resolutionErrors + nonPendingErrors).distinct(),
-                pendingTrashIntent = updatedRequests.firstOrNull()?.pendingIntent,
-                pendingTrashCount = remainingPendingCount,
-                pendingTrashRequests = updatedRequests,
-                operationResults = updatedOperationResults,
-                retryPlan = if (remainingPendingCount == 0 && resolutionErrors.isEmpty()) {
-                    null
-                } else {
-                    result.retryPlan
-                }
+                errors = errors,
+                pendingTrashIntent = remainingRequests.firstOrNull()?.pendingIntent,
+                pendingTrashCount = remaining,
+                pendingTrashRequests = remainingRequests,
+                operationResults = updated,
+                retryPlan = if (clean) null else result.retryPlan
             ),
-            error = resolutionErrors.firstOrNull()
+            error = errors.firstOrNull()
         )
     }
 

@@ -45,13 +45,13 @@ data class SyncDeletionGuardDecision(
         if (!requiresConfirmation) return null
         val highestImpact = impacts.firstOrNull { it.percentLimitReached }
         val reasons = buildList {
-            if (countLimitReached) add("达到数量上限 $countLimit 个")
+            if (countLimitReached) add("数量达到提醒值 $countLimit 个")
             if (percentLimitReached) {
                 val scope = highestImpact?.targetName?.takeIf { it.isNotBlank() }?.let { "$it 中" }.orEmpty()
-                add("${scope}占受保护文件的 $deletePercent%（上限 $percentLimit%）")
+                add("${scope}占比 $deletePercent%（提醒值 $percentLimit%）")
             }
         }
-        return "计划回收 $deleteCount 个文件，${reasons.joinToString("，")}，需要再次确认。"
+        return "计划回收 $deleteCount 个文件，${reasons.joinToString("，")}。请核对回收范围。"
     }
 
     companion object {

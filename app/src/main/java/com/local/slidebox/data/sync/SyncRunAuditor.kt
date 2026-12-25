@@ -95,3 +95,12 @@ object SyncRunAuditor {
         SyncOperationType.CONFLICT_COPY -> 3
     }
 }
+
+/** Keep the operation-level audit intact, but never count an internal snapshot as a user's file. */
+internal fun SyncRunAudit.withFileCounts(plan: SyncExecutionPlan, results: List<SyncOperationResult>): SyncRunAudit {
+    val unfinished = results.count {
+        (it.status == SyncOperationStatus.SKIPPED || it.status == SyncOperationStatus.CANCELLED) &&
+            it.operation.type != SyncOperationType.WRITE_SNAPSHOT && it.operation.type != SyncOperationType.CONFLICT_COPY
+    }
+    return copy(summary = summary.copy(skipped = plan.skippedFiles.size + unfinished))
+}

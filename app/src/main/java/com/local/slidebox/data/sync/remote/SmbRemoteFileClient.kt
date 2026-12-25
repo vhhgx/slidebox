@@ -8,6 +8,7 @@ import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.share.DiskShare
 import com.local.slidebox.data.sync.RemoteTrashPath
+import com.local.slidebox.data.sync.SyncContentHasher
 import com.local.slidebox.data.sync.SyncAccount
 import com.local.slidebox.data.sync.SyncTrashFileExpectation
 import com.local.slidebox.data.sync.TrashRestoreConflictPolicy
@@ -29,7 +30,7 @@ class SmbRemoteFileClient(
         return withShare { share ->
             val base = smbPath(path)
             if (base.isNotBlank() && !share.folderExists(base)) {
-                emptyList()
+                error("远程目录不存在或无法访问：$path")
             } else {
                 share.list(base).filterNot { it.fileName == "." || it.fileName == ".." }.map { file ->
                     RemoteFileEntry(
@@ -44,24 +45,73 @@ class SmbRemoteFileClient(
         }
     }
 
-    override suspend fun upload(path: String, input: InputStream, size: Long): Result<Unit> {
-        remoteSyncFilePathSafetyFailure<Unit>(path)?.let { return it }
+    override suspend fun fileEntry(path: String): Result<RemoteFileEntry?> {
+        remoteSyncFilePathSafetyFailure<RemoteFileEntry?>(path)?.let { return it }
+        return withShare { share -> lookup(share, normalizeRemotePath(path)) }
+    }
+
+    override suspend fun fileEntries(paths: List<String>): Result<List<RemoteFileEntry>> {
+        paths.forEach { remoteSyncFilePathSafetyFailure<List<RemoteFileEntry>>(it)?.let { failure -> return failure } }
+        // One authenticated share per batch, even for a large camera roll. Archive subdirectories
+        // may not have been created yet. Do not turn access or transport errors into missing files.
         return withShare { share ->
-            val normalized = normalizeRemotePath(path)
-            val parent = normalized.substringBeforeLast('/', "/")
-            ensureDirectoryInternal(share, parent)
-            share.openFile(
-                smbPath(normalized),
-                EnumSet.of(AccessMask.GENERIC_WRITE),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OVERWRITE_IF,
-                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
-            ).use { file ->
-                file.outputStream.use { output -> input.copyTo(output) }
+            val parents = hashMapOf<String, Boolean>()
+            paths.mapNotNull { path ->
+                val normalized = normalizeRemotePath(path)
+                val parent = smbPath(normalized.substringBeforeLast('/'))
+                if (parent.isNotEmpty() && !parents.getOrPut(parent) { share.folderExists(parent) }) null
+                else lookup(share, normalized)
             }
         }
     }
+
+    private fun lookup(share: DiskShare, path: String): RemoteFileEntry? {
+        val parent = path.substringBeforeLast('/').ifBlank { "/" }
+        val name = path.substringAfterLast('/')
+        // SMB QUERY_DIRECTORY accepts a search pattern. Use a literal name and still verify the
+        // spelling returned by the server, including on case-insensitive shares.
+        require(name.isNotBlank() && name.none { it in "*?<>\"" }) { "SMB 文件名不能包含通配符" }
+        val matches = share.list(smbPath(parent), name)
+        if (matches.isEmpty()) return null
+        val file = matches.singleOrNull { it.fileName == name }
+            ?: error("SMB 返回的文件名与目标不一致，请检查大小写或重名文件")
+        return RemoteFileEntry(path, file.fileName, file.fileAttributes and DIRECTORY_ATTRIBUTE != 0L,
+            file.endOfFile, file.changeTime.toEpochMillis())
+    }
+
+    override suspend fun upload(path: String, input: InputStream, size: Long) =
+        uploadChecked(path, input, size, null)
+
+    override suspend fun uploadReplacing(expected: RemoteFileEntry, input: InputStream, size: Long) =
+        uploadChecked(expected.path, input, size, expected)
+
+    private suspend fun uploadChecked(path: String, input: InputStream, size: Long, expected: RemoteFileEntry?): Result<Unit> {
+        remoteSyncFilePathSafetyFailure<Unit>(path)?.let { return it }
+        val target = normalizeRemotePath(path)
+        val parent = target.substringBeforeLast('/', "/").ifBlank { "/" }
+        return withShare { share ->
+            ensureDirectoryInternal(share, parent)
+            stagedUpload(target, size, expected,
+                stat = { candidate -> lookup(share, candidate) },
+                write = { temp ->
+                    share.openFile(smbPath(temp), EnumSet.of(AccessMask.GENERIC_WRITE), null,
+                        SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_CREATE,
+                        EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)).use { file ->
+                        file.outputStream.use { input.copyTo(it) }
+                    }
+                },
+                rename = { from, to -> renameFile(share, from, to) },
+                remove = { if (share.fileExists(smbPath(it))) share.rm(smbPath(it)) }
+            )
+        }
+    }
+
+    private fun fileHash(share: DiskShare, path: String): String =
+        share.openFile(smbPath(path), EnumSet.of(AccessMask.GENERIC_READ), null,
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN,
+            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)).use { file ->
+            file.inputStream.use(SyncContentHasher::sha256)
+        }
 
     override suspend fun download(path: String): Result<InputStream> {
         remoteSyncFilePathSafetyFailure<InputStream>(path)?.let { return it }
@@ -181,7 +231,8 @@ class SmbRemoteFileClient(
                 trashPath = normalizedTrashPath,
                 status = TrashRestoreStatus.RESTORED,
                 restoredPath = restoredPath,
-                replacedTrashPath = replaced?.trashPath
+                replacedTrashPath = replaced?.trashPath,
+                replacement = replaced
             )
         }
     }
@@ -200,6 +251,7 @@ class SmbRemoteFileClient(
                 error("远程回收文件不存在：$normalized")
             }
             expectation?.let { expected ->
+                expected.verifyHash { fileHash(share, normalized) }
                 val parent = normalized.substringBeforeLast('/', "/")
                 val fileName = normalized.substringAfterLast('/')
                 val entry = share.list(smbPath(parent))
@@ -241,7 +293,15 @@ class SmbRemoteFileClient(
         var current = ""
         normalized.trim('/').split('/').filter { it.isNotBlank() }.forEach { segment ->
             current = if (current.isBlank()) segment else "$current\\$segment"
-            if (!share.folderExists(current)) share.mkdir(current)
+            if (!share.folderExists(current)) {
+                try {
+                    share.mkdir(current)
+                } catch (error: com.hierynomus.mssmb2.SMBApiException) {
+                    // A second upload can have created this same archive subdirectory.
+                    if (error.status != com.hierynomus.mserref.NtStatus.STATUS_OBJECT_NAME_COLLISION ||
+                        !share.folderExists(current)) throw error
+                }
+            }
         }
     }
 
@@ -253,13 +313,15 @@ class SmbRemoteFileClient(
         if (!share.fileExists(smbPath(normalized))) {
             error("远程回收源文件不存在：$normalized")
         }
+        val sourceSize = share.getFileInformation(smbPath(normalized)).standardInformation.endOfFile
+        val hash = fileHash(share, normalized)
         val trashDir = RemoteTrashPath.directoryForSource(normalized)
         ensureDirectoryInternal(share, trashDir)
         val targetPath = uniqueRemotePath(RemoteTrashPath.defaultPathForSource(normalized)) { candidate ->
             pathExists(share, candidate)
         }
         renameFile(share, normalized, targetPath)
-        return RemoteTrashMoveResult(originalPath = normalized, trashPath = targetPath)
+        return RemoteTrashMoveResult(originalPath = normalized, trashPath = targetPath, size = sourceSize, hash = hash)
     }
 
     private fun renameFile(share: DiskShare, sourcePath: String, destinationPath: String) {

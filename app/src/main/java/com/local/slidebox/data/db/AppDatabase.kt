@@ -7,6 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
+        ScreenshotItem::class,
         SortActionEntity::class,
         SyncAccountEntity::class,
         SyncTargetEntity::class,
@@ -16,10 +17,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncLogDetailEntity::class,
         SyncTrashRecordEntity::class
     ],
-    version = 8,
+    version = 10,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
+    abstract fun screenshots(): ScreenshotDao
     abstract fun sortActionDao(): SortActionDao
     abstract fun syncAccountDao(): SyncAccountDao
     abstract fun syncTargetDao(): SyncTargetDao
@@ -200,6 +202,36 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     "ALTER TABLE `sync_logs` ADD COLUMN `pendingAuthorizationResolved` INTEGER NOT NULL DEFAULT 0"
                 )
+            }
+        }
+
+        // A rule now has its own identity. Keep old IDs so snapshots, trash and logs remain valid.
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sync_rules ADD COLUMN optionsJson TEXT NOT NULL DEFAULT '{}'")
+                db.execSQL("DROP INDEX IF EXISTS index_sync_rules_accountId_targetId")
+                db.execSQL("CREATE INDEX index_sync_rules_accountId_targetId ON sync_rules (accountId, targetId)")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE screenshot_items (
+                        mediaId INTEGER NOT NULL PRIMARY KEY, added INTEGER NOT NULL, status TEXT NOT NULL,
+                        hash TEXT NOT NULL, tree TEXT NOT NULL, account TEXT NOT NULL,
+                        path TEXT NOT NULL, message TEXT NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("ALTER TABLE sync_file_states ADD COLUMN remoteModifiedAt INTEGER")
+                db.execSQL("ALTER TABLE sync_log_details ADD COLUMN sourceModifiedAt INTEGER")
+                // Only phone backup has an unambiguous local timestamp in old album snapshots.
+                db.execSQL("""
+                    UPDATE sync_file_states SET modifiedAt = modifiedAt * 1000
+                    WHERE ruleId IN (SELECT id FROM sync_rules
+                        WHERE targetType = 'ALBUM' AND mode = 'PHONE_TO_REMOTE_BACKUP')
+                    AND modifiedAt BETWEEN 1 AND 9999999999
+                """.trimIndent())
             }
         }
 

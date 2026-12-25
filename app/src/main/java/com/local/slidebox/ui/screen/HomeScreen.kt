@@ -1,525 +1,193 @@
 package com.local.slidebox.ui.screen
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.local.slidebox.data.duplicateAlbumLabels
 import com.local.slidebox.data.model.AlbumItem
 import com.local.slidebox.data.model.PhotoSourceType
-import com.local.slidebox.ui.component.LightSystemBarsEffect
-import com.local.slidebox.ui.component.LinearBottomNavBar
-import com.local.slidebox.ui.component.LinearBottomNavTab
-import com.local.slidebox.ui.component.LinearColors
-import com.local.slidebox.ui.component.LinearCountBadge
-import com.local.slidebox.ui.component.LinearGlassHeader
-import com.local.slidebox.ui.component.LinearGroupedCard
-import com.local.slidebox.ui.component.LinearIconButton
-import com.local.slidebox.ui.component.LinearSectionHeader
-import com.local.slidebox.ui.component.formatCount
-import com.local.slidebox.ui.component.linearGridBackground
+import com.local.slidebox.ui.component.*
 import com.local.slidebox.viewmodel.HomeUiState
 
 @Composable
 fun HomeScreen(
     state: HomeUiState,
+    listState: LazyListState,
     hasPartialPhotoAccess: Boolean,
     onRefresh: () -> Unit,
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenSort: (PhotoSourceType, String?) -> Unit,
-    onOpenAlbums: () -> Unit,
-    onOpenMore: () -> Unit
+    onOpenSort: (PhotoSourceType, String?) -> Unit
 ) {
-    LightSystemBarsEffect()
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .linearGridBackground()
-    ) {
-        Scaffold(
-            containerColor = Color.Transparent,
-            topBar = {
-                LinearGlassHeader(title = "整理") {
-                    LinearIconButton(onClick = onRefresh) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "刷新",
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                }
-            },
-            bottomBar = {
-                LinearBottomNavBar(
-                    selectedTab = LinearBottomNavTab.HOME,
-                    onSelectHome = {},
-                    onSelectAlbums = onOpenAlbums,
-                    onSelectMore = onOpenMore
-                )
-            }
-        ) { padding ->
-            when {
-                !state.hasPermission -> PermissionContent(
-                    modifier = Modifier.padding(padding),
-                    hasPartialPhotoAccess = hasPartialPhotoAccess,
-                    onRequestPermission = onRequestPermission,
-                    onOpenSettings = onOpenSettings
-                )
-                state.isLoading && state.albums.isEmpty() -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(padding),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(color = LinearColors.Accent)
-                    }
-                }
-                else -> {
-                    val cameraAlbum = state.albums.firstOrNull {
-                        it.relativePath.equals("DCIM/Camera/", ignoreCase = true)
-                    }
-                    val otherAlbums = state.albums.filterNot {
-                        it.relativePath.equals("DCIM/Camera/", ignoreCase = true)
-                    }
-
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(padding),
-                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        item(key = "header_uncategorized") {
-                            LinearSectionHeader(title = "未分类区域", meta = "4 BUCKETS")
-                        }
-
-                        item(key = "bento_featured") {
-                            FeaturedUncategorizedCard(
-                                count = state.uncategorizedCount,
-                                onClick = { onOpenSort(PhotoSourceType.UNCATEGORIZED, null) }
-                            )
-                        }
-
-                        item(key = "bento_row") {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                BentoMetricCard(
-                                    label = "最近的",
-                                    count = state.recentCount,
-                                    icon = Icons.Rounded.Schedule,
-                                    onClick = { onOpenSort(PhotoSourceType.RECENT, null) },
-                                    modifier = Modifier.weight(1f)
-                                )
-                                BentoMetricCard(
-                                    label = cameraAlbum?.name ?: "Camera",
-                                    count = state.cameraCount,
-                                    icon = Icons.Rounded.CameraAlt,
-                                    onClick = { onOpenSort(PhotoSourceType.ALBUM, cameraAlbum?.id ?: "DCIM/Camera/") },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-
-                        item(key = "bento_all") {
-                            AllPhotosRowCard(
-                                count = state.allPhotoCount,
-                                onClick = { onOpenSort(PhotoSourceType.ALL, null) }
-                            )
-                        }
-
-                        if (otherAlbums.isNotEmpty()) {
-                            item(key = "header_other_albums") {
-                                Spacer(Modifier.height(10.dp))
-                                LinearSectionHeader(
-                                    title = "其他相册",
-                                    meta = "${otherAlbums.size} ALBUMS"
-                                )
-                            }
-
-                            item(key = "grouped_other_albums") {
-                                LinearGroupedCard {
-                                    otherAlbums.forEachIndexed { index, album ->
-                                        HomeAlbumRow(
-                                            album = album,
-                                            onClick = { onOpenSort(PhotoSourceType.ALBUM, album.id) }
-                                        )
-                                        if (index < otherAlbums.lastIndex) {
-                                            HorizontalDivider(thickness = 1.dp, color = LinearColors.Divider)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (state.targetAlbums.isNotEmpty()) {
-                            val existingPaths = otherAlbums.map { it.relativePath.lowercase() }.toSet()
-                            val extraTargets = state.targetAlbums.filterNot {
-                                it.relativePath.lowercase() in existingPaths
-                            }
-                            if (extraTargets.isNotEmpty()) {
-                                item(key = "header_target_albums") {
-                                    Spacer(Modifier.height(10.dp))
-                                    LinearSectionHeader(
-                                        title = "目标相册",
-                                        meta = "${extraTargets.size} TARGETS"
-                                    )
-                                }
-
-                                item(key = "grouped_target_albums") {
-                                    LinearGroupedCard {
-                                        extraTargets.forEachIndexed { index, album ->
-                                            HomeAlbumRow(
-                                                album = album,
-                                                onClick = { onOpenSort(PhotoSourceType.ALBUM, album.id) }
-                                            )
-                                            if (index < extraTargets.lastIndex) {
-                                                HorizontalDivider(thickness = 1.dp, color = LinearColors.Divider)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        item(key = "bottom_spacer") {
-                            Spacer(Modifier.height(12.dp))
-                        }
-                    }
-                }
-            }
+    Column(Modifier.fillMaxSize()) {
+        SlideHeader("滑动归类", "整理", if (state.hasPermission) "共 ${formatCount(state.allPhotoCount)} 张" else null) {
+            SlideAction(SlideIcons.Refresh, "刷新", enabled = !state.isLoading, onClick = onRefresh)
         }
-    }
-}
-
-@Composable
-private fun FeaturedUncategorizedCard(
-    count: Int,
-    onClick: () -> Unit
-) {
-    val shape = RoundedCornerShape(16.dp)
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(
-                elevation = 10.dp,
-                shape = shape,
-                ambientColor = LinearColors.Accent.copy(alpha = 0.20f),
-                spotColor = LinearColors.Accent.copy(alpha = 0.22f)
+        when {
+            !state.hasPermission -> PermissionContent(
+                Modifier, hasPartialPhotoAccess, onRequestPermission, onOpenSettings
             )
-            .clip(shape)
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.94f),
-                        LinearColors.AccentSurfaceEnd
-                    )
-                )
-            )
-            .clickable(onClick = onClick)
-    ) {
-        Surface(
-            color = Color.Transparent,
-            shape = shape,
-            border = BorderStroke(1.dp, LinearColors.AccentBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(LinearColors.AccentLight)
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(LinearColors.Accent)
-                        )
-                        Text(
-                            text = "待整理队列",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = LinearColors.Accent
-                        )
-                    }
-                    Spacer(Modifier.height(7.dp))
-                    Text(
-                        text = "所有未分类",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = LinearColors.TextMain
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = "点击直接进入滑动整理",
-                        fontSize = 11.sp,
-                        color = LinearColors.TextMuted
-                    )
-                }
-
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = formatCount(count),
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        letterSpacing = (-0.6).sp,
-                        color = LinearColors.Accent,
-                        lineHeight = 30.sp
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "开始清理 →",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        fontFamily = FontFamily.Monospace,
-                        color = LinearColors.Accent
-                    )
-                }
+            state.isLoading && state.albums.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
+                CircularProgressIndicator(color = LinearColors.Accent)
             }
-        }
-    }
-}
-
-@Composable
-private fun BentoMetricCard(
-    label: String,
-    count: Int,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val shape = RoundedCornerShape(16.dp)
-    Surface(
-        modifier = modifier
-            .shadow(
-                elevation = 6.dp,
-                shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.04f),
-                spotColor = Color.Black.copy(alpha = 0.05f)
-            )
-            .clip(shape)
-            .clickable(onClick = onClick),
-        shape = shape,
-        color = LinearColors.CardBg,
-        border = BorderStroke(1.dp, LinearColors.CardBorder)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 15.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = label,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = LinearColors.TextMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(LinearColors.IconTileBg),
-                    contentAlignment = Alignment.Center
+            else -> {
+                val camera = remember(state.albums) {
+                    state.albums.firstOrNull { it.relativePath.equals("DCIM/Camera/", ignoreCase = true) }
+                }
+                val sources = remember(state.albums) {
+                    state.albums.filter { it != camera && it.photoCount > 0 }
+                }
+                val labels = remember(sources) { sources.duplicateAlbumLabels() }
+                LazyColumn(
+                    Modifier.fillMaxSize(), state = listState,
+                    contentPadding = PaddingValues(18.dp, 6.dp, 18.dp, 8.dp)
                 ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = LinearColors.TextMuted
-                    )
+                    state.error?.let { item { SlideText(it, color = LinearColors.Danger, lines = 4) } }
+                    item("uncategorized") {
+                        SortHero(state.uncategorizedCount) { onOpenSort(PhotoSourceType.UNCATEGORIZED, null) }
+                    }
+                    item("scope") {
+                        Row(Modifier.fillMaxWidth().padding(top = 14.dp), Arrangement.spacedBy(8.dp)) {
+                            SortScope("最新照片", state.recentCount, SlideIcons.Time) { onOpenSort(PhotoSourceType.RECENT, null) }
+                            SortScope("全部照片", state.allPhotoCount, SlideIcons.Grid) { onOpenSort(PhotoSourceType.ALL, null) }
+                            SortScope("相机", state.cameraCount, SlideIcons.Photo) { onOpenSort(PhotoSourceType.ALBUM, camera?.id) }
+                        }
+                    }
+                    item("albums") {
+                        SlideSection("整理指定相册", "${sources.size} 个相册", Modifier.padding(top = 18.dp, bottom = 10.dp))
+                    }
+                    items(sources, key = { "album:${it.id}" }, contentType = { "source" }) { album ->
+                        SourceAlbum(album, labels[album.id] ?: album.name) { onOpenSort(PhotoSourceType.ALBUM, album.id) }
+                    }
                 }
-            }
-            Text(
-                text = formatCount(count),
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                letterSpacing = (-0.5).sp,
-                color = LinearColors.TextMain,
-                lineHeight = 26.sp
-            )
-        }
-    }
-}
-
-@Composable
-private fun AllPhotosRowCard(
-    count: Int,
-    onClick: () -> Unit
-) {
-    val shape = RoundedCornerShape(16.dp)
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(
-                elevation = 6.dp,
-                shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.04f),
-                spotColor = Color.Black.copy(alpha = 0.05f)
-            )
-            .clip(shape)
-            .clickable(onClick = onClick),
-        shape = shape,
-        color = LinearColors.CardBg,
-        border = BorderStroke(1.dp, LinearColors.CardBorder)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 15.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(LinearColors.IconTileBg),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.GridView,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = LinearColors.TextMuted
-                    )
-                }
-                Text(
-                    text = "所有照片",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = LinearColors.TextMain
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = formatCount(count),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = (-0.3).sp,
-                    color = LinearColors.TextMain
-                )
-                Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = LinearColors.TextPlaceholder
-                )
             }
         }
     }
 }
 
 @Composable
-private fun HomeAlbumRow(
-    album: AlbumItem,
-    onClick: () -> Unit
-) {
+private fun SortHero(count: Int, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(22.dp)
+    val warm = LinearColors.Accent.copy(alpha = .66f)
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+        Modifier.fillMaxWidth()
+            .shadow(10.dp, shape, ambientColor = warm, spotColor = warm)
+            .background(Brush.linearGradient(listOf(Color(0xF5FFFFFF), Color(0xF2FFF4E8))))
+            .border(1.dp, LinearColors.Accent.copy(alpha = .26f), shape)
+            .clickable(enabled = count > 0, role = Role.Button, onClick = onClick)
+            .padding(19.dp, 19.dp, 19.dp, 17.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = album.name,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Medium,
-            color = LinearColors.TextMain,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = 12.dp)
-        )
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            LinearCountBadge(count = album.photoCount)
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-                tint = LinearColors.TextPlaceholder
+        Column(Modifier.weight(1f)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SlideText(formatCount(count), 34, 750, modifier = Modifier.alignByBaseline().weight(1f, false), height = 34, spacing = -1.19)
+                SlideText("张未归类", 12, 550, LinearColors.AccentText, Modifier.alignByBaseline())
+            }
+            SlideText("待整理照片", 14, 600, Color(0xFF27272A), Modifier.padding(top = 6.dp))
+            SlideText(if (count == 0) "暂无待整理照片" else "尚未移入新建相册", 11.5, color = LinearColors.TextMuted,
+                modifier = Modifier.padding(top = 3.dp), lines = 2)
+            Row(
+                Modifier.padding(top = 13.dp).alpha(if (count > 0) 1f else .46f)
+                    .shadow(5.dp, CircleShape, ambientColor = warm, spotColor = LinearColors.Accent)
+                    .background(LinearColors.Accent).padding(horizontal = 14.dp, vertical = 7.dp),
+                Arrangement.spacedBy(5.dp), Alignment.CenterVertically
+            ) {
+                SlideText("开始整理", 12.5, 600, Color.White)
+                Icon(SlideIcons.Next, null, Modifier.size(13.dp), Color.White)
+            }
+        }
+        PhotoDeck()
+    }
+}
+
+@Composable
+private fun PhotoDeck() {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val cards = remember(density) {
+        with(density) {
+            listOf(
+                Brush.linearGradient(listOf(Color(0xFFFDE68A), Color(0xFFF97316))),
+                Brush.linearGradient(0f to Color(0xFFBAE6FD), .55f to Color(0xFF38BDF8), 1f to Color(0xFF0284C7)),
+                Brush.linearGradient(0f to Color(0xFFFED7AA), .45f to Color(0xFFFB923C), 1f to Color(0xFF7C2D12),
+                    start = Offset(18.dp.toPx(), 0f), end = Offset(52.dp.toPx(), 86.dp.toPx()))
             )
         }
+    }
+    val shape = RoundedCornerShape(12.dp)
+    Box(Modifier.padding(end = 4.dp).size(96.dp, 104.dp)) {
+        cards.forEachIndexed { index, brush ->
+            val offset = when (index) { 0 -> 4 to 10; 1 -> 16 to 7; else -> 10 to 4 }
+            Box(
+                Modifier.offset(offset.first.dp, offset.second.dp).size(70.dp, 86.dp)
+                    .rotate(when (index) { 0 -> -10f; 1 -> 7f; else -> -2f })
+                    .shadow(8.dp, shape).background(brush).border(2.5.dp, Color.White, shape).padding(8.dp)
+            ) {
+                if (index == 2) Spacer(Modifier.align(Alignment.BottomStart).size(26.dp, 3.dp).background(Color(0xBFFFFFFF), CircleShape))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.SortScope(label: String, count: Int, icon: ImageVector, onClick: () -> Unit) {
+    val available = count > 0
+    val itemWidth = (LocalConfiguration.current.screenWidthDp - 52) / 3
+    val labelWidth = with(LocalDensity.current) { 12.sp.toDp().value * 4.1f }
+    val compact = itemWidth < labelWidth + 46
+    val narrow = itemWidth < labelWidth + 33
+    val showIcon = itemWidth >= labelWidth + 27
+    Row(
+        Modifier.weight(1f).heightIn(min = 54.dp).alpha(if (available) 1f else .5f)
+            .slideSurface(14.dp, Color(0xE0FFFFFF)).clickable(enabled = available, role = Role.Button, onClick = onClick)
+            .padding(horizontal = when { narrow -> 5.dp; compact -> 6.dp; else -> 11.dp }, vertical = 10.dp),
+        Arrangement.spacedBy(when { narrow -> 4.dp; compact -> 5.dp; else -> 8.dp }, Alignment.CenterHorizontally), Alignment.CenterVertically
+    ) {
+        if (showIcon) Icon(icon, null, Modifier.size(if (narrow) 12.dp else 15.dp), if (available) LinearColors.AccentText else LinearColors.TextPlaceholder)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp),
+            horizontalAlignment = if (showIcon) Alignment.Start else Alignment.CenterHorizontally) {
+            SlideText(label, 12, 600, height = 14.4, lines = 2)
+            SlideText(if (available) "${formatCount(count)} 张" else "暂无", 10.5, color = LinearColors.TextPlaceholder)
+        }
+    }
+}
+
+@Composable
+private fun SourceAlbum(album: AlbumItem, title: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 8.dp).slideSurface(15.dp, Color(0xE0FFFFFF), Color(0x11171717))
+            .clickable(role = Role.Button, onClick = onClick).padding(11.dp, 10.dp, 13.dp, 10.dp),
+        Arrangement.spacedBy(11.dp), Alignment.CenterVertically
+    ) {
+        AlbumThumbnail(album, Modifier.size(38.dp))
+        Column(Modifier.weight(1f), Arrangement.spacedBy(1.dp)) {
+            SlideText(title, 13.5, 600, height = 16.9)
+            SlideText("${formatCount(album.photoCount)} 张照片", 11.5, color = LinearColors.TextPlaceholder)
+        }
+        SlideText("整理", 11.5, 600, LinearColors.AccentText,
+            Modifier.background(LinearColors.Accent.copy(alpha = .085f), CircleShape).padding(10.dp, 5.dp))
     }
 }
 

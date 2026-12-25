@@ -40,10 +40,10 @@ data class SyncSafetySettings(
     )
 
     companion object {
-        const val MIN_DELETE_COUNT = 5
-        const val MAX_DELETE_COUNT = 100
+        const val MIN_DELETE_COUNT = 0
+        const val MAX_DELETE_COUNT = 999
         const val DEFAULT_MAX_DELETE_COUNT = 20
-        const val MIN_DELETE_PERCENT = 5
+        const val MIN_DELETE_PERCENT = 0
         const val MAX_DELETE_PERCENT = 100
         const val DEFAULT_MAX_DELETE_PERCENT = 25
         val DEFAULT = SyncSafetySettings()

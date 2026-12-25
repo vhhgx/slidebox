@@ -1,62 +1,83 @@
 package com.local.slidebox.data
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.local.slidebox.data.model.AlbumItem
+import com.local.slidebox.data.sync.SyncRule
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 private val Context.albumDataStore by preferencesDataStore("albums")
 
-class AlbumRepository(
-    private val context: Context
+class AlbumRepository internal constructor(
+    private val store: DataStore<Preferences>,
+    rules: Flow<List<SyncRule>>
 ) {
+    constructor(context: Context, rules: Flow<List<SyncRule>>) : this(context.albumDataStore, rules)
+
     private val targetAlbumKey = stringSetPreferencesKey("target_albums")
 
-    val targetAlbums: Flow<List<AlbumItem>> =
-        context.albumDataStore.data.map { preferences ->
-            preferences[targetAlbumKey]
-                .orEmpty()
-                .mapNotNull { encoded -> decodeAlbum(encoded) }
-                .sortedBy { it.name.lowercase() }
+    private val residentKey = stringSetPreferencesKey("resident_paths")
+    private val excludedKey = stringSetPreferencesKey("hidden_empty_paths")
+    private val pinsKey = stringSetPreferencesKey("pinned_paths")
+
+    private val preferences = store.data.map { data ->
+        AlbumLibrary(
+            created = data[targetAlbumKey].orEmpty().mapNotNull(::decodeAlbum).sortedBy { it.name.lowercase() },
+            residents = data[residentKey].orEmpty(), excluded = data[excludedKey].orEmpty(),
+            pins = data[pinsKey].orEmpty()
+        )
+    }
+
+    val targetAlbums: Flow<List<AlbumItem>> = preferences.map { it.created }.distinctUntilChanged()
+
+    internal val library = combine(preferences, rules) { prefs, savedRules -> prefs.copy(rules = savedRules) }
+
+    suspend fun setResident(path: String, enabled: Boolean) {
+        val normalized = requireNotNull(mediaDestinationPath(path)) { "此目录无法直接移入照片" }
+        store.edit { data ->
+            data[residentKey] = data[residentKey].orEmpty().togglePath(normalized, enabled)
+            data[excludedKey] = data[excludedKey].orEmpty().togglePath(normalized, !enabled)
         }
+    }
+
+    suspend fun setPinned(path: String, enabled: Boolean) {
+        store.edit { data ->
+            data[pinsKey] = data[pinsKey].orEmpty().togglePath(path, enabled)
+        }
+    }
+
+    private fun Set<String>.togglePath(path: String, enabled: Boolean): Set<String> =
+        filterNotTo(linkedSetOf()) { it.albumKey() == path.albumKey() }.apply { if (enabled) add(path) }
 
     suspend fun createAlbum(name: String): Result<AlbumItem> = runCatching {
         val normalized = name.trim()
-        validateAlbumName(normalized)?.let { throw IllegalArgumentException(it) }
+        albumNameError(normalized)?.let { throw IllegalArgumentException(it) }
 
         val relativePath = "Pictures/$normalized/"
-        val album = AlbumItem(
-            id = relativePath,
-            name = normalized,
-            relativePath = relativePath,
-            photoCount = 0,
-            coverUri = null
-        )
-
-        context.albumDataStore.edit { preferences ->
-            val current = preferences[targetAlbumKey].orEmpty()
-            if (current.mapNotNull(::decodeAlbum).any { it.name.equals(normalized, ignoreCase = true) }) {
-                throw IllegalArgumentException("相册已存在")
+        // Reuse a previously hidden empty album, preserving the directory spelling used by its rules.
+        val key = relativePath.albumKey()
+        val saved = store.edit { data ->
+            val current = data[targetAlbumKey].orEmpty()
+            val hidden = data[excludedKey].orEmpty()
+            val hiddenPath = hidden.firstOrNull { it.albumKey() == key }
+            val exists = current.any { decodeAlbum(it)?.relativePath?.albumKey() == key }
+            require(!exists || hiddenPath != null) { "相册已存在" }
+            if (!exists) {
+                val path = hiddenPath ?: relativePath
+                val album = AlbumItem(path, path.trimEnd('/').substringAfterLast('/'), path, 0, null)
+                data[targetAlbumKey] = current + encodeAlbum(album)
             }
-            preferences[targetAlbumKey] = current + encodeAlbum(album)
+            data[excludedKey] = hidden.togglePath(relativePath, false)
         }
-        album
-    }
-
-    fun validateAlbumName(name: String, existing: List<AlbumItem> = emptyList()): String? {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return "相册名称不能为空"
-        if (trimmed.length > 80) return "相册名称过长"
-        if (trimmed.any { it in setOf('/', '\\', ':', '*', '?', '"', '<', '>', '|') }) {
-            return "相册名称不能包含路径特殊字符"
-        }
-        if (existing.any { it.name.equals(trimmed, ignoreCase = true) }) {
-            return "相册已存在"
-        }
-        return null
+        saved[targetAlbumKey].orEmpty().asSequence().mapNotNull(::decodeAlbum)
+            .first { it.relativePath.albumKey() == key }
     }
 
     private fun encodeAlbum(album: AlbumItem): String =

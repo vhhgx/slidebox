@@ -1,6 +1,7 @@
 package com.local.slidebox.ui.screen
 
 import android.app.PendingIntent
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -21,38 +22,29 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,13 +65,8 @@ import coil.compose.AsyncImage
 import com.local.slidebox.data.model.AlbumItem
 import com.local.slidebox.data.model.PhotoItem
 import com.local.slidebox.data.model.PhotoSourceType
-import com.local.slidebox.ui.component.AlbumBottomBar
-import com.local.slidebox.ui.component.CreateAlbumDialog
-import com.local.slidebox.ui.component.GesturePhotoCard
-import com.local.slidebox.ui.component.LightSystemBarsEffect
-import com.local.slidebox.ui.component.LinearColors
-import com.local.slidebox.ui.component.LinearIconButton
-import com.local.slidebox.ui.component.linearGridBackground
+import androidx.compose.ui.semantics.Role
+import com.local.slidebox.ui.component.*
 import com.local.slidebox.viewmodel.SortUiState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -88,6 +75,9 @@ import java.util.Locale
 private enum class ConfirmSheetMode { FINISH, CANCEL }
 
 private val LinearOrganizeColors = LinearColors
+
+private val recoverableTrash get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+private val removalAction get() = if (recoverableTrash) "回收" else "永久删除"
 
 @Composable
 fun SortScreen(
@@ -105,19 +95,16 @@ fun SortScreen(
     onScopedStorageResult: (Boolean) -> Unit,
     onConfirmPendingActions: () -> Unit,
     onUndoLastQueuedAction: () -> Unit,
-    onRestoreQueuedDelete: (Long) -> Unit,
     onRestoreQueuedDeletes: (Set<Long>) -> Unit,
     onKeepQueuedDeletes: (Set<Long>) -> Unit,
     onDiscardPendingActions: () -> Unit
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
-    var showCreateDialog by remember { mutableStateOf(false) }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
     var showTrashPage by remember { mutableStateOf(false) }
     var confirmSheet by remember { mutableStateOf<ConfirmSheetMode?>(null) }
     var highlightedAlbumId by remember { mutableStateOf<String?>(null) }
     var pendingSourceSwitch by remember { mutableStateOf<Pair<PhotoSourceType, String?>?>(null) }
-
-    LightSystemBarsEffect()
 
     LaunchedEffect(state.targetAlbums) {
         if (highlightedAlbumId == null && state.targetAlbums.isNotEmpty()) {
@@ -159,27 +146,15 @@ fun SortScreen(
     }
 
     pendingSourceSwitch?.let { (targetSource, targetAlbumId) ->
-        AlertDialog(
-            onDismissRequest = { pendingSourceSwitch = null },
-            containerColor = Color.White,
-            titleContentColor = LinearOrganizeColors.TextMain,
-            textContentColor = LinearOrganizeColors.TextMuted,
-            title = { Text("切换整理来源？") },
-            text = { Text("当前有 ${state.queuedActions.size} 个待处理更改，切换相册将放弃这些未提交的操作。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingSourceSwitch = null
-                        onSelectSource(targetSource, targetAlbumId)
-                    }
-                ) { Text("放弃并切换", color = LinearOrganizeColors.Danger) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingSourceSwitch = null }) {
-                    Text("取消", color = LinearOrganizeColors.TextMuted)
-                }
+        SlideSheet("切换整理来源", { pendingSourceSwitch = null }, dock = {
+            SlideButton("取消", primary = false) { pendingSourceSwitch = null }
+            SlideButton("放弃并切换", Modifier.weight(1f), danger = true) {
+                pendingSourceSwitch = null
+                onSelectSource(targetSource, targetAlbumId)
             }
-        )
+        }) {
+            SlideNotice("切换相册将放弃当前 ${state.queuedActions.size} 个待处理更改。原文件会保留。", true)
+        }
     }
 
     if (showTrashPage) {
@@ -224,21 +199,21 @@ fun SortScreen(
                 )
             },
             bottomBar = {
-                if (confirmSheet == null) {
-                    SortBottomPanel(
-                        state = state,
-                        highlightedAlbumId = highlightedAlbumId,
-                        onMoveToAlbum = { album ->
-                            highlightedAlbumId = album.id
-                            onMoveToAlbum(album)
-                        },
-                        onCreateAlbumClick = { showCreateDialog = true },
-                        onCancel = {
-                            if (state.queuedActions.isEmpty()) onBack() else confirmSheet = ConfirmSheetMode.CANCEL
-                        },
-                        onDone = { confirmSheet = ConfirmSheetMode.FINISH }
-                    )
-                }
+                SortBottomPanel(
+                    state = state,
+                    highlightedAlbumId = highlightedAlbumId,
+                    onMoveToAlbum = { album ->
+                        highlightedAlbumId = album.id
+                        onMoveToAlbum(album)
+                    },
+                    onCreateAlbumClick = { showCreateDialog = true },
+                    onCancel = {
+                        if (state.queuedActions.isEmpty()) onBack() else confirmSheet = ConfirmSheetMode.CANCEL
+                    },
+                    onDone = {
+                        if (state.queuedActions.isEmpty()) onBack() else confirmSheet = ConfirmSheetMode.FINISH
+                    }
+                )
             }
         ) { padding ->
             Box(
@@ -253,6 +228,9 @@ fun SortScreen(
                             color = LinearOrganizeColors.Accent
                         )
                     }
+                    state.pageFailed && state.photos.isEmpty() -> SlideButton(
+                        "重试读取照片", Modifier.align(Alignment.Center), onClick = onRefresh
+                    )
                     state.isFinished -> FinishedContent(state = state)
                     else -> Box(
                         modifier = Modifier
@@ -277,6 +255,17 @@ fun SortScreen(
             }
         }
 
+        if (state.isApplying) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(.15f)).clickable(
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                indication = null, onClick = {}
+            ), Alignment.Center) {
+                Row(Modifier.slideSurface().padding(15.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), color = LinearOrganizeColors.Accent, strokeWidth = 2.dp)
+                    SlideText("正在应用更改", 13, 600)
+                }
+            }
+        }
         confirmSheet?.let { mode ->
             ConfirmActionSheet(
                 mode = mode,
@@ -366,51 +355,10 @@ private fun OrganizeTopBar(
                     )
                 }
 
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    containerColor = Color.White,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, LinearOrganizeColors.CardBorder),
-                    modifier = Modifier.widthIn(min = 196.dp, max = 260.dp)
-                ) {
-                    val builtInSources = listOf(
-                        PhotoSourceType.RECENT to "最近的",
-                        PhotoSourceType.UNCATEGORIZED to "所有未分类",
-                        PhotoSourceType.ALL to "所有"
-                    )
-                    builtInSources.forEach { (type, label) ->
-                        val isSelected = sourceType == type
-                        SourceMenuItem(
-                            label = label,
-                            count = null,
-                            selected = isSelected,
-                            onClick = {
-                                menuExpanded = false
-                                onSelectSource(type, null)
-                            }
-                        )
-                    }
-
-                    if (sourceAlbums.isNotEmpty()) {
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 4.dp),
-                            thickness = 1.dp,
-                            color = LinearOrganizeColors.Divider
-                        )
-                        sourceAlbums.forEach { album ->
-                            val isSelected = sourceType == PhotoSourceType.ALBUM &&
-                                (selectedAlbumId == album.id || selectedAlbumId == album.relativePath)
-                            SourceMenuItem(
-                                label = album.name,
-                                count = album.photoCount,
-                                selected = isSelected,
-                                onClick = {
-                                    menuExpanded = false
-                                    onSelectSource(PhotoSourceType.ALBUM, album.id)
-                                }
-                            )
-                        }
+                if (menuExpanded) {
+                    SortSourceSheet(sourceType, selectedAlbumId, sourceAlbums, { menuExpanded = false }) { type, album ->
+                        menuExpanded = false
+                        onSelectSource(type, album)
                     }
                 }
             }
@@ -435,7 +383,7 @@ private fun OrganizeTopBar(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "回收站",
+                    contentDescription = if (recoverableTrash) "回收站" else "待删除照片",
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -481,17 +429,26 @@ private fun SortBottomPanel(
 
         if (!state.isFinished) {
             Spacer(Modifier.height(14.dp))
-            Text(
-                text = "转移到相册..",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = LinearOrganizeColors.TextMuted,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(Modifier.height(12.dp))
+            val currentPath = state.currentPhoto?.relativePath
+            val targets = remember(state.targetAlbums, currentPath) {
+                state.targetAlbums.filterNot { it.relativePath.equals(currentPath, true) }
+            }
+            var showTargets by rememberSaveable { mutableStateOf(false) }
+            if (showTargets) {
+                AlbumDestinationSheet(targets, { showTargets = false },
+                    onNew = { showTargets = false; onCreateAlbumClick() }) {
+                    showTargets = false
+                    onMoveToAlbum(it)
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                SlideText("移到相册", 12, 600, LinearOrganizeColors.TextMuted)
+                SlideText("全部相册 ›", 12, 600, Color(0xFFC54C08), Modifier.clickable { showTargets = true }.padding(4.dp))
+            }
+            Spacer(Modifier.height(8.dp))
             AlbumBottomBar(
-                albums = state.targetAlbums,
+                albums = targets,
                 onAlbumClick = onMoveToAlbum,
                 onCreateAlbumClick = onCreateAlbumClick,
                 highlightedAlbumId = highlightedAlbumId
@@ -564,7 +521,7 @@ private fun FinishedContent(state: SortUiState) {
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            text = "待移动 ${state.queuedMoveCount} 张 · 待删除 ${state.queuedDeleteCount} 张",
+            text = "待移动 ${state.queuedMoveCount} 张 · 待$removalAction ${state.queuedDeleteCount} 张",
             fontSize = 13.sp,
             fontFamily = FontFamily.Monospace,
             color = LinearOrganizeColors.TextMuted
@@ -580,90 +537,41 @@ private fun ConfirmActionSheet(
     onConfirmFinish: () -> Unit,
     onConfirmCancel: () -> Unit
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.36f))
-            .clickable(onClick = onDismiss),
-        contentAlignment = Alignment.BottomCenter
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = false, onClick = {}),
-            color = Color.White,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            border = BorderStroke(1.dp, LinearOrganizeColors.CardBorder)
-        ) {
-            Column(
-                modifier = Modifier
-                    .navigationBarsPadding()
-                    .padding(24.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = if (mode == ConfirmSheetMode.FINISH) "是否结束整理?" else "是否取消整理?",
-                        modifier = Modifier.weight(1f),
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = LinearOrganizeColors.TextMain
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭",
-                            tint = LinearOrganizeColors.TextMuted
-                        )
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = if (mode == ConfirmSheetMode.FINISH) {
-                        "确认更改至画廊。系统将显示确认提示。"
-                    } else {
-                        "${state.queuedActions.size} 个待处理更改将被放弃"
-                    },
-                    fontSize = 13.sp,
-                    color = LinearOrganizeColors.TextMuted
-                )
-                Spacer(Modifier.height(16.dp))
-                Text(
-                    text = "• 删除 ${state.queuedDeleteCount} 张照片",
-                    fontSize = 14.sp,
-                    color = LinearOrganizeColors.TextMain
-                )
-                if (state.queuedMoveCount > 0) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "• 移动 ${state.queuedMoveCount} 张照片",
-                        fontSize = 14.sp,
-                        color = LinearOrganizeColors.TextMain
-                    )
-                }
-                Spacer(Modifier.height(22.dp))
-                Button(
-                    onClick = if (mode == ConfirmSheetMode.FINISH) onConfirmFinish else onConfirmCancel,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (mode == ConfirmSheetMode.FINISH) {
-                            LinearOrganizeColors.Accent
-                        } else {
-                            LinearOrganizeColors.Danger
-                        },
-                        contentColor = Color.White
-                    )
-                ) {
-                    Text(
-                        text = if (mode == ConfirmSheetMode.FINISH) {
-                            "确认更改 (${state.queuedActions.size})"
-                        } else {
-                            "取消更改 (${state.queuedActions.size})"
-                        },
-                        fontWeight = FontWeight.SemiBold
-                    )
+    val finish = mode == ConfirmSheetMode.FINISH
+    val permanent = finish && state.queuedDeleteCount > 0 && !recoverableTrash
+    val count = state.queuedActions.size
+    val byDestination = remember(state.queuedActions) {
+        state.queuedActions.mapNotNull { it.targetAlbum }.groupingBy { it.relativePath }.eachCount()
+    }
+    SlideSheet(if (finish) "确认整理" else "取消整理", onDismiss, dock = {
+        SlideButton("继续整理", primary = false, onClick = onDismiss)
+        SlideButton(when {
+            !finish -> "放弃更改 ($count)"
+            permanent -> "确认永久删除 ${state.queuedDeleteCount} 张"
+            else -> "确认更改 ($count)"
+        }, Modifier.weight(1f),
+            danger = !finish || state.queuedDeleteCount > 0, enabled = !state.isApplying,
+            onClick = if (finish) onConfirmFinish else onConfirmCancel)
+    }) {
+        if (finish) {
+            SlideNotice(when {
+                permanent -> "Android 10 没有系统回收站。确认后将永久删除所选照片，无法恢复。"
+                state.queuedDeleteCount > 0 -> "请核对移动目录和回收数量。Android 可能会请求操作授权。"
+                else -> "请核对移动目录和照片数量。Android 可能会请求操作授权。"
+            }, state.queuedDeleteCount > 0)
+        } else SlideNotice("将放弃以下更改，照片保留在原位置。", true)
+        if (state.queuedDeleteCount > 0) SlideGroup {
+            SlideRow("$removalAction ${state.queuedDeleteCount} 张照片",
+                if (recoverableTrash) "移入系统回收站" else "无法恢复", SlideIcons.Trash, danger = true)
+        }
+        if (byDestination.isNotEmpty()) {
+            SlideLabel("移动 ${state.queuedMoveCount} 张照片")
+            SlideGroup {
+                byDestination.entries.forEachIndexed { i, (path, size) ->
+                    if (i > 0) SlideDivider()
+                    SlideRow(path.trimEnd('/').substringAfterLast('/'), path, SlideIcons.Folder, trailing = {
+                        SlideText("$size 张", 12, 600, LinearOrganizeColors.AccentText)
+                    })
                 }
             }
         }
@@ -685,28 +593,17 @@ private fun TrashQueuePage(
 
     if (confirmKeepDelete) {
         val count = selected.size
-        AlertDialog(
-            onDismissRequest = { confirmKeepDelete = false },
-            containerColor = Color.White,
-            titleContentColor = LinearOrganizeColors.TextMain,
-            textContentColor = LinearOrganizeColors.TextMuted,
-            title = { Text("确认删除 $count 张照片？") },
-            text = { Text("这些照片将在点击“完成”时随同步一起移入系统回收站。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmKeepDelete = false
-                        onKeepDelete(selected)
-                        selected = emptySet()
-                    }
-                ) { Text("标记删除", color = LinearOrganizeColors.Danger) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmKeepDelete = false }) {
-                    Text("取消", color = LinearOrganizeColors.TextMuted)
-                }
+        SlideSheet("标记$removalAction", { confirmKeepDelete = false }, dock = {
+            SlideButton("取消", primary = false) { confirmKeepDelete = false }
+            SlideButton("确认标记 ($count)", Modifier.weight(1f), danger = true) {
+                confirmKeepDelete = false
+                onKeepDelete(selected)
+                selected = emptySet()
             }
-        )
+        }) {
+            SlideNotice(if (recoverableTrash) "这 $count 张照片将在完成整理并确认后移入系统回收站。"
+                else "完成整理并确认后，这 $count 张照片将被永久删除，无法恢复。", true)
+        }
     }
 
     Box(
@@ -717,34 +614,8 @@ private fun TrashQueuePage(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    LinearIconButton(
-                        onClick = onClose,
-                        size = 36.dp,
-                        enabled = true,
-                        borderColor = LinearOrganizeColors.CardBorder,
-                        contentColor = LinearOrganizeColors.TextMain
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "返回",
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    Text(
-                        text = "回收站",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = LinearOrganizeColors.TextMain
-                    )
-                    Spacer(Modifier.size(36.dp))
+                SyncSubHeader("待${removalAction}照片", onClose) {
+                    SlideText("${state.queuedDeleteCount} 张", 12, 500, LinearOrganizeColors.TextMuted)
                 }
             },
             bottomBar = {
@@ -756,31 +627,14 @@ private fun TrashQueuePage(
                             .navigationBarsPadding()
                     ) {
                         HorizontalDivider(thickness = 1.dp, color = LinearOrganizeColors.CardBorder)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    onRestore(selected)
-                                    selected = emptySet()
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, LinearOrganizeColors.CardBorder),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = LinearOrganizeColors.TextMain)
-                            ) { Text("恢复 (${selected.size})") }
-                            Button(
-                                onClick = { confirmKeepDelete = true },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = LinearOrganizeColors.Danger,
-                                    contentColor = Color.White
-                                )
-                            ) { Text("删除 (${selected.size})") }
+                        Row(Modifier.fillMaxWidth().padding(18.dp, 10.dp, 18.dp, 14.dp), Arrangement.spacedBy(10.dp)) {
+                            SlideButton("恢复 (${selected.size})", Modifier.weight(1f), primary = false) {
+                                onRestore(selected)
+                                selected = emptySet()
+                            }
+                            SlideButton("标记$removalAction (${selected.size})", Modifier.weight(1f), danger = true) {
+                                confirmKeepDelete = true
+                            }
                         }
                     }
                 }
@@ -793,7 +647,7 @@ private fun TrashQueuePage(
                         .padding(padding),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("没有待删除照片", color = LinearOrganizeColors.TextMuted, fontSize = 13.sp)
+                    Text("没有待${removalAction}照片", color = LinearOrganizeColors.TextMuted, fontSize = 13.sp)
                 }
             } else {
                 LazyColumn(
@@ -866,7 +720,7 @@ private fun TrashQueueRow(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "待删除",
+                    text = "待$removalAction",
                     color = LinearOrganizeColors.TextMuted,
                     fontSize = 12.sp
                 )
@@ -892,48 +746,53 @@ private fun formatProgressMeta(progressText: String, photo: PhotoItem?): String 
 }
 
 @Composable
-private fun SourceMenuItem(
-    label: String,
-    count: Int?,
-    selected: Boolean,
-    onClick: () -> Unit
+private fun SortSourceSheet(
+    sourceType: PhotoSourceType,
+    selectedId: String?,
+    albums: List<AlbumItem>,
+    dismiss: () -> Unit,
+    choose: (PhotoSourceType, String?) -> Unit
 ) {
-    DropdownMenuItem(
-        text = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = label,
-                    modifier = Modifier.weight(1f),
-                    fontSize = 13.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (selected) LinearOrganizeColors.Accent else LinearOrganizeColors.TextMain,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (count != null) {
-                    Text(
-                        text = count.toString(),
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (selected) LinearOrganizeColors.Accent else LinearOrganizeColors.TextPlaceholder
-                    )
-                }
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = LinearOrganizeColors.Accent
-                    )
+    var query by rememberSaveable { mutableStateOf("") }
+    val shown = remember(query, albums) {
+        val term = query.trim()
+        albums.filter { it.photoCount > 0 && (term.isEmpty() || it.name.contains(term, true) || it.relativePath.contains(term, true)) }
+    }
+    SlideSheet("切换整理来源", dismiss, scrollable = false) {
+        SlideField(query, "搜索相册名称或目录") { query = it }
+        Spacer(Modifier.height(12.dp))
+        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+            if (query.isBlank()) item(key = "ranges") {
+                SlideGroup {
+                    listOf(PhotoSourceType.UNCATEGORIZED, PhotoSourceType.RECENT, PhotoSourceType.ALL)
+                        .forEachIndexed { i, type ->
+                            if (i > 0) SlideDivider()
+                            SlideChoice(activeSourceTitle(type, null, emptyList()), selected = type == sourceType) {
+                                choose(type, null)
+                            }
+                        }
                 }
             }
-        },
-        onClick = onClick
-    )
+            item(key = "caption") { SlideLabel("整理指定相册 · ${shown.size}") }
+            items(shown, key = { it.id }, contentType = { "source" }) { album ->
+                Row(Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                    choose(PhotoSourceType.ALBUM, album.id)
+                }.padding(vertical = 8.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+                    AlbumThumbnail(album, Modifier.size(38.dp))
+                    Column(Modifier.weight(1f)) {
+                        SlideText(album.name, 13.5, 600)
+                        SlideText(album.relativePath, 11.5, color = LinearOrganizeColors.TextMuted, lines = 3)
+                    }
+                    SlideText("${album.photoCount} 张", 12, color = LinearOrganizeColors.TextMuted)
+                    if (sourceType == PhotoSourceType.ALBUM && (album.id == selectedId || album.relativePath == selectedId)) {
+                        Icon(SlideIcons.Check, "已选择", Modifier.size(16.dp), LinearOrganizeColors.AccentText)
+                    }
+                }
+                SlideDivider()
+            }
+            if (shown.isEmpty()) item { SlideNotice("没有匹配的相册") }
+        }
+    }
 }
 
 private fun activeSourceTitle(
@@ -941,9 +800,9 @@ private fun activeSourceTitle(
     selectedAlbumId: String?,
     sourceAlbums: List<AlbumItem>
 ): String = when (type) {
-    PhotoSourceType.RECENT -> "最近的"
-    PhotoSourceType.ALL -> "所有"
-    PhotoSourceType.UNCATEGORIZED -> "所有未分类"
+    PhotoSourceType.RECENT -> "最新照片"
+    PhotoSourceType.ALL -> "全部照片"
+    PhotoSourceType.UNCATEGORIZED -> "未归类照片"
     PhotoSourceType.ALBUM -> sourceAlbums.firstOrNull {
         it.id == selectedAlbumId || it.relativePath == selectedAlbumId
     }?.name ?: selectedAlbumId?.trim('/')?.substringAfterLast('/')?.ifBlank { null } ?: "相册"

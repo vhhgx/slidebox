@@ -66,6 +66,9 @@ interface SyncTargetDao {
 @Dao
 interface SyncRuleDao {
     @Query("SELECT * FROM sync_rules ORDER BY targetName COLLATE NOCASE")
+    suspend fun allRules(): List<SyncRuleEntity>
+
+    @Query("SELECT * FROM sync_rules ORDER BY targetName COLLATE NOCASE")
     fun observeRules(): Flow<List<SyncRuleEntity>>
 
     @Query("SELECT * FROM sync_rules WHERE accountId = :accountId ORDER BY targetName COLLATE NOCASE")
@@ -97,6 +100,12 @@ interface SyncRuleDao {
 
     @Delete
     suspend fun delete(rule: SyncRuleEntity)
+
+    @Transaction
+    suspend fun deleteAndClear(rule: SyncRuleEntity) {
+        clearFileStates(rule.id)
+        delete(rule)
+    }
 
     @Query("DELETE FROM sync_rules WHERE accountId = :accountId")
     suspend fun deleteForAccount(accountId: String)
@@ -137,14 +146,36 @@ interface SyncLogDao {
     @Query("SELECT * FROM sync_logs ORDER BY createdAt DESC LIMIT :limit")
     fun observeLogs(limit: Int = 50): Flow<List<SyncLogEntity>>
 
+    // Existing logs already store the real error per operation, even when the run message
+    // was overwritten after MediaStore confirmation. Never load all successful rows for the list.
+    @Query("""
+        SELECT logId, COUNT(*) AS failed,
+            SUM(CASE WHEN operationType = 'UPLOAD_LOCAL_TO_REMOTE' THEN 1 ELSE 0 END) AS uploads,
+            SUM(CASE WHEN operationType = 'DOWNLOAD_REMOTE_TO_LOCAL' THEN 1 ELSE 0 END) AS downloads,
+            MIN(message) AS reason,
+            CASE WHEN COUNT(DISTINCT ruleId) = 1 THEN MIN(ruleId) ELSE NULL END AS ruleId
+        FROM sync_log_details
+        WHERE logId IN (SELECT id FROM sync_logs ORDER BY createdAt DESC LIMIT :limit)
+          AND status = 'FAILED'
+        GROUP BY logId
+    """)
+    fun observeFailureCounts(limit: Int = 50): Flow<List<com.local.slidebox.data.sync.SyncFailureCount>>
+
     @Query("SELECT * FROM sync_log_details WHERE logId = :logId ORDER BY sortOrder ASC")
     suspend fun getDetailsForLog(logId: String): List<SyncLogDetailEntity>
 
-    @Query("SELECT * FROM sync_logs WHERE pendingAuthorization > 0 AND pendingAuthorizationResolved = 0 ORDER BY createdAt DESC LIMIT 1")
-    suspend fun getLatestPendingAuthorizationLog(): SyncLogEntity?
+    @Query("""SELECT * FROM sync_log_details WHERE logId = :logId AND status = 'FAILED'
+        AND operationType = 'UPLOAD_LOCAL_TO_REMOTE' ORDER BY sortOrder ASC""")
+    suspend fun failedUploads(logId: String): List<SyncLogDetailEntity>
 
-    @Query("UPDATE sync_logs SET pendingAuthorization = 0, pendingAuthorizationResolved = 1 WHERE id IN (:logIds)")
-    suspend fun resolvePendingAuthorization(logIds: List<String>)
+    @Query("SELECT * FROM sync_logs WHERE id = :logId")
+    suspend fun getLog(logId: String): SyncLogEntity?
+
+    @Transaction
+    suspend fun saveAuthorizationResult(log: SyncLogEntity, changes: List<SyncLogDetailEntity>) {
+        insertDetails(changes)
+        insert(log)
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(log: SyncLogEntity)
@@ -172,6 +203,12 @@ interface SyncTrashDao {
 
     @Query("SELECT * FROM sync_trash_records WHERE operationId = :operationId LIMIT 1")
     suspend fun getByOperationId(operationId: String): SyncTrashRecordEntity?
+
+    @Query("SELECT * FROM sync_trash_records WHERE operationId IN (:operationIds)")
+    suspend fun getByOperationIds(operationIds: List<String>): List<SyncTrashRecordEntity>
+
+    @Upsert
+    suspend fun upsertAll(records: List<SyncTrashRecordEntity>)
 
     @Query(
         """

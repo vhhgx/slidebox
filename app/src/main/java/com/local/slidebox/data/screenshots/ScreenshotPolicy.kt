@@ -1,0 +1,58 @@
+package com.local.slidebox.data.screenshots
+
+import java.net.URI
+
+data class ScreenshotConfig(
+    val enabled: Boolean = false,
+    val endpoint: String = "",
+    val model: String = "",
+    val encryptedKey: String = "",
+    val instructions: String = "保留票据、订单、行程、学习笔记和重要聊天。将临时分享、广告、重复提示等归档。不确定时保留。",
+    val tree: String = "",
+    val accountId: String = "",
+    val remoteDirectory: String = "",
+    val firstId: Long = 0,
+    val since: Long = 0,
+    val revision: String = "",
+    val customApi: Boolean = false
+)
+
+object ScreenshotPolicy {
+    private val folder = Regex("screenshots?|screen[ _-]?captures?|截屏|屏幕截图|截图|螢幕截圖|螢幕快照", RegexOption.IGNORE_CASE)
+    private val prefix = Regex("^(screen[ _-]?shot|screen[ _-]?capture|截屏|截图|屏幕截图|螢幕截圖|螢幕快照)([ _.-]|[0-9])", RegexOption.IGNORE_CASE)
+
+    fun isScreenshotFolder(path: String?) = path != null && folder.matches(path.trim('/').substringAfterLast('/'))
+
+    fun matches(path: String?, name: String): Boolean {
+        return isScreenshotFolder(path) && (prefix.containsMatchIn(name) || name.firstOrNull()?.isDigit() == true)
+    }
+
+    fun endpoint(value: String, customApi: Boolean = false): String {
+        val uri = runCatching { URI(value.trim()) }.getOrNull()
+        require(uri != null && uri.scheme == "https" && uri.host != null &&
+            uri.userInfo == null && uri.fragment == null && uri.rawQuery == null) {
+            "请输入 HTTPS 接口地址，不要包含密钥或查询参数"
+        }
+        if (customApi) return value.trim()
+        val base = value.trim().trimEnd('/')
+        return when {
+            uri.path.trim('/').isEmpty() -> "$base/v1/chat/completions"
+            base.endsWith("/v1") -> "$base/chat/completions"
+            else -> base
+        }
+    }
+
+    fun shouldArchive(response: String) = response.trim() == "ARCHIVE"
+
+    fun archiveName(id: Long, hash: String, mime: String): String {
+        val extension = when (mime) {
+            "image/png" -> "png"
+            "image/jpeg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/heic" -> "heic"
+            "image/heif" -> "heif"
+            else -> error("暂不支持此图片格式")
+        }
+        return "capture_${id}_${hash.take(16)}.$extension"
+    }
+}

@@ -31,18 +31,40 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun migratesFromVersion2ToVersion8() {
+    fun migratesFromVersion2ToVersion10() {
         migrateAndAssert(startVersion = 2, createSchema = ::createVersion2Schema)
     }
 
     @Test
-    fun migratesFromVersion1ToVersion8() {
+    fun migratesFromVersion1ToVersion10() {
         migrateAndAssert(startVersion = 1, createSchema = ::createVersion1Schema)
     }
 
     @Test
-    fun migratesFromVersion7ToVersion8() {
+    fun migratesFromVersion7ToVersion10() {
         migrateAndAssert(startVersion = 7, createSchema = ::createVersion7Schema)
+    }
+
+    @Test
+    fun migratesFromVersion8ToVersion10() {
+        migrateAndAssert(8) { db ->
+            createVersion7Schema(db)
+            AppDatabase.MIGRATION_7_8.migrate(db)
+        }
+    }
+
+    @Test
+    fun upgradesNineWithoutChangingRuleIdentity() {
+        migrateAndAssert(9) { db ->
+            createVersion7Schema(db)
+            AppDatabase.MIGRATION_7_8.migrate(db)
+            AppDatabase.MIGRATION_8_9.migrate(db)
+            db.execSQL("""
+                INSERT INTO sync_rules
+                (id, accountId, targetId, targetType, targetName, remotePath, mode, enabled, lastSyncAt)
+                VALUES ('old-rule','nas','camera','ALBUM','相机','/pictures','PHONE_TO_REMOTE_BACKUP',1,999)
+            """.trimIndent())
+        }
     }
 
     private fun migrateAndAssert(
@@ -53,7 +75,7 @@ class AppDatabaseMigrationTest {
             helper.writableDatabase
         }
 
-        openHelper(version = 8, onUpgrade = { db, oldVersion, newVersion ->
+        openHelper(version = 10, onUpgrade = { db, oldVersion, newVersion ->
             if (oldVersion < 2) AppDatabase.MIGRATION_1_2.migrate(db)
             if (oldVersion < 3) AppDatabase.MIGRATION_2_3.migrate(db)
             if (oldVersion < 4) AppDatabase.MIGRATION_3_4.migrate(db)
@@ -61,11 +83,26 @@ class AppDatabaseMigrationTest {
             if (oldVersion < 6) AppDatabase.MIGRATION_5_6.migrate(db)
             if (oldVersion < 7) AppDatabase.MIGRATION_6_7.migrate(db)
             if (oldVersion < 8) AppDatabase.MIGRATION_7_8.migrate(db)
-            assertEquals(8, newVersion)
+            if (oldVersion < 9) AppDatabase.MIGRATION_8_9.migrate(db)
+            if (oldVersion < 10) AppDatabase.MIGRATION_9_10.migrate(db)
+            assertEquals(10, newVersion)
         }).use { helper ->
             val db = helper.writableDatabase
-            assertEquals(8, db.version)
+            assertEquals(10, db.version)
+            assertTrue(columnExists(db, "sync_rules", "optionsJson"))
+            assertTrue(!indexIsUnique(db, "sync_rules", "index_sync_rules_accountId_targetId"))
+            if (startVersion == 9) {
+                db.query("SELECT id, optionsJson, lastSyncAt FROM sync_rules").use {
+                    assertTrue(it.moveToFirst())
+                    assertEquals("old-rule", it.getString(0))
+                    assertEquals("{}", it.getString(1))
+                    assertEquals(999L, it.getLong(2))
+                }
+            }
+            assertTrue(columnExists(db, "sync_file_states", "remoteModifiedAt"))
             assertTrue(tableExists(db, "sync_accounts"))
+            assertTrue(tableExists(db, "screenshot_items"))
+            assertTrue(columnExists(db, "sync_log_details", "sourceModifiedAt"))
             assertTrue(columnExists(db, "sync_logs", "pendingAuthorization"))
             assertTrue(tableExists(db, "sync_log_details"))
             assertTrue(columnExists(db, "sync_log_details", "riskType"))

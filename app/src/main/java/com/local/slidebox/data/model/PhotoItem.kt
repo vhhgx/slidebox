@@ -13,5 +13,7 @@ data class PhotoItem(
     val height: Int?,
     val bucketId: String?,
     val bucketName: String?,
-    val relativePath: String?
+    val relativePath: String?,
+    val takenAtMillis: Long? = null,
+    val mimeType: String? = null
 )

@@ -11,7 +11,7 @@ data class SyncRemoteEndpointIdentity(
     companion object {
         fun from(account: SyncAccount): SyncRemoteEndpointIdentity = SyncRemoteEndpointIdentity(
             protocol = account.protocol,
-            host = account.host.trim().lowercase(),
+            host = if (account.protocol == SyncProtocol.WEBDAV) account.host.trim() else account.host.trim().lowercase(),
             port = account.port,
             share = account.share?.trim()?.takeIf { it.isNotEmpty() },
             domain = account.domain?.trim()?.takeIf { it.isNotEmpty() },

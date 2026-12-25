@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -58,6 +59,23 @@ object PermissionHelper {
         requiredReadPermissions().any { permission ->
             ActivityCompat.shouldShowRequestPermissionRationale(activity, permission)
         }
+
+    fun canManageMedia(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && MediaStore.canManageMedia(context)
+
+    /** Without special access Android owns the confirmation. Android 10 deletes permanently. */
+    fun confirmTrashInApp(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || canManageMedia(context)
+
+    fun openMediaManagement(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val action = Settings.ACTION_REQUEST_MANAGE_MEDIA
+        val app = Uri.fromParts("package", context.packageName, null)
+        // Some vendors only expose the list and reject the per-application deep link.
+        return listOf(Intent(action, app), Intent(action)).any { intent ->
+            runCatching { context.startActivity(intent) }.isSuccess
+        }
+    }
 
     fun appSettingsIntent(context: Context): Intent =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {

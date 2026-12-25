@@ -86,6 +86,11 @@ class AppDatabaseSmokeTest {
         val stored = database.syncRuleDao().getRule(account.id, target.id)
         assertNotNull(stored)
         assertEquals(SyncConflictPolicy.PREFER_LOCAL.name, stored?.conflictPolicy)
+        val copy = rule.copy(id = "rule-2", remotePath = "/travel")
+        database.syncRuleDao().upsert(copy)
+        assertEquals(2, database.syncRuleDao().getEnabledRulesForTarget(target.id).size)
+        assertEquals(rule, database.syncRuleDao().getRuleById(rule.id))
+        assertEquals(copy, database.syncRuleDao().getRuleById(copy.id))
     }
 
     @Test

@@ -1,5 +1,7 @@
 package com.local.slidebox
 
+import com.local.slidebox.data.sync.FileKind
+import com.local.slidebox.data.sync.RuleFilter
 import com.local.slidebox.data.sync.SyncMode
 import com.local.slidebox.data.sync.SyncRule
 import com.local.slidebox.data.sync.SyncRuleHealthChecker
@@ -83,6 +85,17 @@ class SyncRuleHealthCheckerTest {
             "Camera · Home NAS：/Camera/.slidebox_trash：远程路径不能位于 .slidebox_trash 回收目录",
             check.errors.single().format()
         )
+    }
+
+    @Test
+    fun ordinaryBackupsDoNotRepeatHelpTextAndUnsupportedAlbumFiltersFailBeforeSync() {
+        val rule = albumRule(mode = SyncMode.PHONE_TO_REMOTE_BACKUP)
+        assertTrue(SyncRuleHealthChecker.check(rule).warnings.isEmpty())
+        val docs = RuleFilter(kinds = setOf(FileKind.DOCUMENT))
+        val invalid = SyncRuleHealthChecker.check(rule.copy(options = rule.options.copy(filter = docs)))
+        assertTrue(invalid.errors.single().message.contains("照片"))
+        val tree = localDirectoryRule("content://qa/directory", mode = SyncMode.PHONE_TO_REMOTE_BACKUP)
+        assertTrue(SyncRuleHealthChecker.check(tree.copy(options = tree.options.copy(filter = docs))).errors.isEmpty())
     }
 
     @Test

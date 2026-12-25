@@ -288,11 +288,11 @@ object SyncRetryPlanner {
             return
         }
         if (operation.type == SyncOperationType.CONFLICT_COPY) {
-            warnings += "${operation.displayName} 的冲突副本状态需要重新预览后处理，已阻止直接重试"
+            warnings += "${operation.displayName} 的冲突副本状态需要重新检查规则后处理，已阻止直接重试"
             return
         }
         if (isCancelledSourceTrashRetry(operation, resultByOperationId[operation.id])) {
-            warnings += "${operation.displayName} 的源端回收因同步取消未执行，请重新预览后再同步"
+            warnings += "${operation.displayName} 的源端回收因同步取消未执行，请检查后再同步"
             return
         }
         if (requiresCopyPrerequisiteForRetry(operation, ruleMode) && operation.prerequisiteOperationIds.isEmpty()) {
@@ -305,7 +305,7 @@ object SyncRetryPlanner {
             val prerequisiteStatus = resultByOperationId[prerequisiteId]?.status
             when {
                 prerequisite == null -> {
-                    warnings += "${operation.displayName} 的前置操作不存在，重试前需要重新预览"
+                    warnings += "${operation.displayName} 的前置操作不存在，重试前需要重新检查规则"
                     unfinishedPrerequisiteIds += prerequisiteId
                 }
                 prerequisiteStatus == SyncOperationStatus.SUCCESS && operation.riskType == SyncRiskType.SOURCE_TRASH -> {
@@ -684,4 +684,23 @@ object SyncRetryPreflight {
             )
         }
     }
+}
+
+/** Only an unchanged plain copy with a recorded source can be retried without a new preview. */
+internal fun SyncRetryPlan.needsFreshPreview(rules: List<SyncRule>): Boolean {
+    val byId = rules.associateBy { it.id }
+    return operations.any { op ->
+        val rule = byId[op.ruleId] ?: return@any true
+        !rule.active || !rule.mode.isBackupMode() || rule.accountId != op.accountId || rule.targetId != op.targetId ||
+            op.replacedAlbumKey != null || op.destinationSize != null || op.conflictPath != null ||
+            !op.transfer || op.sourceModifiedAt == null || rule.options.encryptionKey.isNotBlank() ||
+            rule.options.aiOnly || rule.options.archive != ArchiveMode.ORIGINAL ||
+            rule.mode.inbound != (op.type == SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL)
+    }
+}
+
+internal fun SyncRetryPlan.matchesCopies(plan: SyncExecutionPlan): Boolean {
+    fun SyncOperation.comparable() = copy(id = "", accountName = null, targetName = "")
+    val current = plan.operations.filter { it.transfer }.mapTo(hashSetOf()) { it.comparable() }
+    return operations.all { it.comparable() in current }
 }

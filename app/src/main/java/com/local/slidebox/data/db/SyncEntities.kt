@@ -8,6 +8,7 @@ import com.local.slidebox.data.sync.SyncAccount
 import com.local.slidebox.data.sync.SyncConflictPolicy
 import com.local.slidebox.data.sync.SyncFileState
 import com.local.slidebox.data.sync.SyncMode
+import com.local.slidebox.data.sync.SyncRuleOptions
 import com.local.slidebox.data.sync.SyncOperationResult
 import com.local.slidebox.data.sync.SyncOperationStatus
 import com.local.slidebox.data.sync.SyncOperationType
@@ -47,7 +48,7 @@ data class SyncTargetEntity(
 
 @Entity(
     tableName = "sync_rules",
-    indices = [Index(value = ["accountId", "targetId"], unique = true)]
+    indices = [Index(value = ["accountId", "targetId"])]
 )
 data class SyncRuleEntity(
     @PrimaryKey val id: String,
@@ -63,7 +64,8 @@ data class SyncRuleEntity(
     @ColumnInfo(defaultValue = "KEEP_BOTH")
     val conflictPolicy: String = SyncConflictPolicy.KEEP_BOTH.name,
     val enabled: Boolean,
-    val lastSyncAt: Long?
+    val lastSyncAt: Long?,
+    @ColumnInfo(defaultValue = "'{}'") val optionsJson: String = "{}"
 )
 
 @Entity(
@@ -79,7 +81,8 @@ data class SyncFileStateEntity(
     val size: Long,
     val modifiedAt: Long,
     val contentHash: String?,
-    val lastSyncedAt: Long
+    val lastSyncedAt: Long,
+    val remoteModifiedAt: Long? = null
 )
 
 @Entity(tableName = "sync_logs")
@@ -125,7 +128,8 @@ data class SyncLogDetailEntity(
     val destinationPath: String?,
     val size: Long,
     val prerequisiteOperationIds: String,
-    val message: String?
+    val message: String?,
+    val sourceModifiedAt: Long? = null
 )
 
 @Entity(
@@ -205,6 +209,7 @@ fun SyncOperationResult.toLogDetailEntity(
     sourcePath = operation.sourcePath,
     destinationPath = operation.destinationPath,
     size = operation.size,
+    sourceModifiedAt = operation.sourceModifiedAt,
     prerequisiteOperationIds = operation.prerequisiteOperationIds.joinToString("\n"),
     message = message
 )
@@ -227,6 +232,7 @@ fun SyncLogDetailEntity.toOperationResult(): SyncOperationResult? {
             destinationPath = destinationPath,
             displayName = displayName,
             size = size,
+            sourceModifiedAt = sourceModifiedAt,
             prerequisiteOperationIds = prerequisiteOperationIds
                 .lineSequence()
                 .map { it.trim() }
@@ -276,7 +282,8 @@ fun SyncRuleEntity.toModel(): SyncRule = SyncRule(
     mode = SyncMode.valueOf(mode),
     conflictPolicy = runCatching { SyncConflictPolicy.valueOf(conflictPolicy) }.getOrDefault(SyncConflictPolicy.KEEP_BOTH),
     enabled = enabled,
-    lastSyncAt = lastSyncAt
+    lastSyncAt = lastSyncAt,
+    options = SyncRuleOptions.decode(optionsJson)
 )
 
 fun SyncFileStateEntity.toModel(): SyncFileState = SyncFileState(
@@ -329,5 +336,6 @@ fun SyncRule.toEntity(): SyncRuleEntity = SyncRuleEntity(
     mode = mode.name,
     conflictPolicy = conflictPolicy.name,
     enabled = enabled,
-    lastSyncAt = lastSyncAt
+    lastSyncAt = lastSyncAt,
+    optionsJson = options.encode()
 )

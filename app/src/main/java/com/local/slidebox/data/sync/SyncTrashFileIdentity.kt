@@ -2,8 +2,13 @@ package com.local.slidebox.data.sync
 
 data class SyncTrashFileExpectation(
     val size: Long,
-    val modifiedAt: Long? = null
-)
+    val modifiedAt: Long? = null,
+    val hash: String? = null
+) {
+    fun verifyHash(read: () -> String) {
+        if (hash != null) check(hash == read()) { "回收文件内容已变化，已停止永久清理" }
+    }
+}
 
 fun trashFileIdentityError(
     actualSize: Long,

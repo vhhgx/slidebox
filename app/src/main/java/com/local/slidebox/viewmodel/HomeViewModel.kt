@@ -8,7 +8,8 @@ import com.local.slidebox.data.model.AlbumItem
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import com.local.slidebox.data.uncategorizedCount
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -33,30 +34,31 @@ class HomeViewModel(
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
+    private var loading: Job? = null
+
     init {
         viewModelScope.launch {
             albumRepository.targetAlbums.collect { targets ->
-                _uiState.update { it.copy(targetAlbums = targets) }
+                _uiState.update { it.copy(targetAlbums = targets, uncategorizedCount = it.albums.uncategorizedCount(targets.map { album -> album.relativePath }.toSet())) }
             }
         }
     }
 
     fun refresh(hasPermission: Boolean) {
-        _uiState.update { it.copy(hasPermission = hasPermission, error = null) }
-        if (!hasPermission) return
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
+        loading?.cancel()
+        if (!hasPermission) {
+            _uiState.update { HomeUiState(targetAlbums = it.targetAlbums) }
+            return
+        }
+        loading = viewModelScope.launch {
+            _uiState.update { it.copy(hasPermission = true, isLoading = it.albums.isEmpty(), error = null) }
             val albumsResult = mediaRepository.loadAlbums()
             val albums = albumsResult.getOrElse { error ->
                 _uiState.update { it.copy(isLoading = false, error = error.message ?: "读取相册失败") }
                 return@launch
             }
-            val targets = albumRepository.targetAlbums.first()
-            val targetPaths = targets.map { it.relativePath }.toSet()
-            val allCount = mediaRepository.countAllPhotos().getOrDefault(0)
-            val recentCount = mediaRepository.countRecentPhotos().getOrDefault(0)
-            val unclassifiedCount = mediaRepository.countUncategorizedPhotos(targetPaths).getOrDefault(0)
+            val allCount = albums.sumOf { it.photoCount }
+            val recentCount = minOf(allCount, MediaRepository.RECENT_LIMIT)
             val cameraCount = albums.firstOrNull { it.relativePath.equals(CAMERA_ALBUM_ID, ignoreCase = true) }?.photoCount ?: 0
             _uiState.update {
                 it.copy(
@@ -64,7 +66,7 @@ class HomeViewModel(
                     albums = albums,
                     allPhotoCount = allCount,
                     recentCount = recentCount,
-                    uncategorizedCount = unclassifiedCount,
+                    uncategorizedCount = albums.uncategorizedCount(it.targetAlbums.map { album -> album.relativePath }.toSet()),
                     cameraCount = cameraCount,
                     error = null
                 )

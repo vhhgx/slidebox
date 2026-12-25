@@ -33,7 +33,7 @@ class PasswordCipher {
         }.getOrDefault("")
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
         (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEY_STORE)
         generator.init(
@@ -43,10 +43,11 @@ class PasswordCipher {
                 .setRandomizedEncryptionRequired(true)
                 .build()
         )
-        return generator.generateKey()
+        generator.generateKey()
     }
 
     private companion object {
+        val keyLock = Any()
         const val ANDROID_KEY_STORE = "AndroidKeyStore"
         const val KEY_ALIAS = "slidebox_sync_password"
         const val TRANSFORMATION = "AES/GCM/NoPadding"

@@ -196,6 +196,50 @@ class SyncTrashPermissionResultHandlerTest {
         assertEquals(1, update.result.pendingTrashCount)
     }
 
+    @Test
+    fun verifiedReturnReplacesThePendingFailureAndNeverHidesUnrelatedErrors() {
+        val pending = runResult(SyncRetryPlan(operations = emptyList()))
+        val resolution = SyncMediaTrashResolution(confirmedOperationIds = setOf(pending.operationResults.single().operation.id))
+        val resolved = SyncTrashPermissionResultHandler.applyResolution(
+            pending.copy(errors = pending.errors.dropLast(1)), resolution
+        ).result
+        assertEquals(SyncRunStatus.COMPLETED, resolved.status)
+        assertEquals(1, resolved.summary.localTrash)
+        assertEquals(emptyList<String>(), resolved.errors)
+        assertNull(resolved.retryPlan)
+        val warning = SyncTrashPermissionResultHandler.applyResolution(pending, resolution).result
+        assertEquals(SyncRunStatus.FAILED, warning.status)
+        assertEquals(listOf("远程扫描警告"), warning.errors)
+    }
+
+    @Test
+    fun userDecliningTrashLeavesVerifiedUploadsOutOfRetry() {
+        val original = runResult(SyncRetryPlan(operations = listOf(operation())))
+        val pending = original.copy(errors = original.errors.dropLast(1))
+        val declined = SyncTrashPermissionResultHandler.applyResolution(
+            pending, SyncMediaTrashResolution(keptOperationIds = setOf(pending.operationResults.single().operation.id))
+        ).result
+        assertEquals(SyncRunStatus.ORIGINALS_KEPT, declined.status)
+        assertEquals(1, declined.summary.uploads)
+        assertEquals(0, declined.summary.localTrash)
+        assertEquals(0, declined.summary.pendingAuthorization)
+        assertEquals(SyncOperationStatus.CANCELLED, declined.operationResults.single().status)
+        assertNull(declined.retryPlan)
+        assertEquals(emptyList<String>(), declined.errors)
+    }
+
+    @Test
+    fun unrelatedOrUnverifiableSystemResultsCannotResolvePendingFiles() {
+        val pending = runResult(SyncRetryPlan(operations = emptyList()))
+        val unchanged = SyncTrashPermissionResultHandler.applyResolution(
+            pending, SyncMediaTrashResolution(confirmedOperationIds = setOf("not-this-photo"))
+        ).result
+        assertEquals(SyncRunStatus.FAILED, unchanged.status)
+        assertEquals(0, unchanged.summary.localTrash)
+        assertEquals(1, unchanged.summary.pendingAuthorization)
+        assertEquals(1, unchanged.pendingTrashCount)
+    }
+
     private fun runResult(retryPlan: SyncRetryPlan) = SyncRunResult(
         accountId = "account-1",
         targetId = "album:camera",

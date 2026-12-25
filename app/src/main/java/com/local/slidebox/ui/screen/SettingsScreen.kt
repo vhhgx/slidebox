@@ -1,389 +1,244 @@
 package com.local.slidebox.ui.screen
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.rememberScrollState
+import android.os.Build
+import androidx.compose.foundation.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.local.slidebox.util.PermissionHelper
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.local.slidebox.ui.component.LightSystemBarsEffect
-import com.local.slidebox.ui.component.LinearColors
-import com.local.slidebox.ui.component.LinearIconButton
-import com.local.slidebox.ui.component.linearGridBackground
+import com.local.slidebox.data.screenshots.ScreenshotStore
+import com.local.slidebox.data.sync.SyncInterval
+import com.local.slidebox.data.sync.SyncSafetySettings
+import com.local.slidebox.data.sync.SyncTrashRetention
+import com.local.slidebox.ui.component.*
+import com.local.slidebox.ui.component.LinearColors as Ink
 import com.local.slidebox.util.PhotoReadAccess
+import com.local.slidebox.viewmodel.SyncSettingsUiState
 
 @Composable
 fun SettingsScreen(
     photoReadAccess: PhotoReadAccess,
-    onBack: () -> Unit,
+    state: SyncSettingsUiState,
+    trashCount: Int,
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenSyncSettings: () -> Unit
+    onOpenScreenshots: () -> Unit,
+    onGlobal: () -> Unit,
+    onChange: (SyncSafetySettings) -> Unit,
+    onTrash: () -> Unit
 ) {
-    LightSystemBarsEffect()
+    val context = LocalContext.current
+    var permissionsOpen by rememberSaveable { mutableStateOf(false) }
+    val mediaManagementAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val aiEnabled by remember(context) { ScreenshotStore(context).enabled }.collectAsState(false)
+    val permission = when (photoReadAccess) {
+        PhotoReadAccess.FULL -> "已授权" to "全部照片 ›"
+        PhotoReadAccess.PARTIAL -> "部分授权" to "部分照片 ›"
+        PhotoReadAccess.NONE -> "未授权" to "点击授权 ›"
+    }
+    val summary = if (state.backgroundTwoWaySyncEnabled)
+        "默认每 ${state.syncScheduleSettings.interval.label}" else "后台已暂停"
+    Column(Modifier.fillMaxSize()) {
+        SlideHeader("偏好与保护", "设置")
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp, 6.dp, 18.dp, 8.dp),
+            Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), Arrangement.spacedBy(10.dp)) {
+                StatusTile(SlideIcons.Gallery, permission.first, "照片权限",
+                    if (mediaManagementAvailable && photoReadAccess == PhotoReadAccess.FULL) "访问与回收确认 ›" else permission.second,
+                    warm = false, good = photoReadAccess == PhotoReadAccess.FULL,
+                    onClick = when {
+                        mediaManagementAvailable -> { { permissionsOpen = true } }
+                        photoReadAccess == PhotoReadAccess.FULL -> onOpenSettings
+                        else -> onRequestPermission
+                    })
+                StatusTile(SlideIcons.Ai, if (aiEnabled) "已开启" else "已关闭", "AI 截图归档",
+                    if (aiEnabled) "自动识别归档 ›" else "点击配置接口 ›", warm = true, onClick = onOpenScreenshots)
+            }
+            Row(Modifier.fillMaxWidth().slideSurface(18.dp).clickable(role = Role.Button, onClick = onGlobal)
+                .padding(17.dp, 15.dp), Arrangement.spacedBy(11.dp), Alignment.CenterVertically) {
+                PreferenceTitle(SlideIcons.Sync, "同步默认与高级设置", "$summary · 自动化、备份与诊断")
+                Icon(SlideIcons.Chevron, null, Modifier.size(14.dp), Color(0xFFB4B4BA))
+            }
+            SafetyCard(state.syncSafetySettings, trashCount, onChange, onTrash)
+        }
+    }
+    if (permissionsOpen && mediaManagementAvailable) {
+        PhotoAccessSheet(photoReadAccess, onRequestPermission, onOpenSettings) { permissionsOpen = false }
+    }
+}
 
-    val (statusLabel, statusDesc, statusBg, statusColor) = when (photoReadAccess) {
-        PhotoReadAccess.FULL -> Quadruple(
-            "已授权",
-            "已允许访问所有本地图片",
-            LinearColors.SuccessBg,
-            LinearColors.Success
-        )
-        PhotoReadAccess.PARTIAL -> Quadruple(
-            "部分授权",
-            "当前只允许访问部分照片；完整整理和同步需要允许所有照片",
-            LinearColors.WarningBg,
-            LinearColors.Warning
-        )
-        PhotoReadAccess.NONE -> Quadruple(
-            "未授权",
-            "需要照片访问权限才能整理本地图片",
-            LinearColors.Danger.copy(alpha = 0.10f),
-            LinearColors.Danger
-        )
+@Composable
+internal fun rememberMediaManagement(): Boolean {
+    val context = LocalContext.current
+    var managed by remember(context) { mutableStateOf(PermissionHelper.canManageMedia(context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        managed = PermissionHelper.canManageMedia(context)
+    }
+    return managed
+}
+
+@Composable
+private fun PhotoAccessSheet(access: PhotoReadAccess, request: () -> Unit, settings: () -> Unit, close: () -> Unit) {
+    val context = LocalContext.current
+    val managed = rememberMediaManagement()
+    val full = access == PhotoReadAccess.FULL
+    var unavailable by remember { mutableStateOf(false) }
+    SlideSheet("照片权限", close) {
+        SlideGroup {
+            SlideRow("照片访问", when (access) {
+                PhotoReadAccess.FULL -> "全部照片"
+                PhotoReadAccess.PARTIAL -> "仅选中的照片"
+                PhotoReadAccess.NONE -> "未授权"
+            }, SlideIcons.Gallery, onClick = if (full) settings else request)
+            SlideDivider()
+            SlideRow("媒体管理", when {
+                managed && !full -> "已开启 · 照片访问受限"
+                !full -> "需先允许访问全部照片"
+                managed -> "已开启 · 在应用内确认回收"
+                else -> "未开启 · 由系统确认回收"
+            }, SlideIcons.Bin) {
+                if (!full && !managed) request() else unavailable = !PermissionHelper.openMediaManagement(context)
+            }
+        }
+        Hint("开启后，删除单张照片只需在应用内确认，仍可从系统回收站恢复。")
+        SlideNotice("此权限对整个应用生效。应用可以修改和删除可访问的媒体。同步移至远端时，确认上传并回收后，校验成功的原图会直接进入系统回收站。")
+        if (unavailable) SlideNotice("无法直接打开。请在系统设置中搜索「媒体管理应用」。", true)
+    }
+}
+
+internal val SyncInterval.label: String
+    get() = when (this) {
+        SyncInterval.EVERY_15_MINUTES -> "15 分钟"
+        SyncInterval.EVERY_30_MINUTES -> "30 分钟"
+        SyncInterval.EVERY_HOUR -> "1 小时"
+        SyncInterval.EVERY_6_HOURS -> "6 小时"
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .linearGridBackground()
-    ) {
-        Scaffold(
-            containerColor = Color.Transparent,
-            topBar = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(LinearColors.HeaderBg)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        LinearIconButton(
-                            onClick = onBack,
-                            contentColor = LinearColors.TextMain
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回",
-                                modifier = Modifier.size(17.dp)
-                            )
-                        }
-                        Text(
-                            text = "更多",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = (-0.3).sp,
-                            color = LinearColors.TextMain
-                        )
-                    }
-                    HorizontalDivider(thickness = 1.dp, color = LinearColors.CardBorder)
-                }
+@Composable
+private fun RowScope.StatusTile(
+    icon: ImageVector, badge: String, title: String, detail: String, warm: Boolean, good: Boolean = false,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(18.dp)
+    val surface = if (warm) Modifier.background(Brush.linearGradient(listOf(Color(0xF5FFFFFF), Color(0xEBFFF6EC))))
+        .border(1.dp, Ink.Accent.copy(alpha = .22f), shape)
+    else Modifier.slideSurface(18.dp)
+    val tone = when { warm -> Ink.AccentText; good -> Ink.SuccessText; else -> Ink.TextMuted }
+    Column(Modifier.weight(1f).fillMaxHeight().clip(shape).then(surface).clickable(role = Role.Button, onClick = onClick)
+        .padding(15.dp, 15.dp, 15.dp, 14.dp), Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            Box(Modifier.size(32.dp).background(if (warm) Ink.AccentLight else Color(0x0D171717), RoundedCornerShape(10.dp)),
+                Alignment.Center) {
+                Icon(icon, null, Modifier.size(18.dp), if (warm) Ink.AccentText else Color(0xFF27272A))
             }
-        ) { padding ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .navigationBarsPadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 18.dp)
-            ) {
-                Text(
-                    text = "系统权限",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.2.sp,
-                    color = LinearColors.TextMuted,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 10.dp)
-                )
-
-                val cardShape = RoundedCornerShape(18.dp)
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .shadow(
-                            elevation = 6.dp,
-                            shape = cardShape,
-                            ambientColor = Color.Black.copy(alpha = 0.04f),
-                            spotColor = Color.Black.copy(alpha = 0.05f)
-                        ),
-                    shape = cardShape,
-                    color = LinearColors.CardBg,
-                    border = BorderStroke(1.dp, LinearColors.CardBorder)
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(11.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(LinearColors.BadgeBg),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Image,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                        tint = LinearColors.TextMain
-                                    )
-                                }
-                                Column {
-                                    Text(
-                                        text = "照片权限",
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = LinearColors.TextMain
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = statusDesc,
-                                        fontSize = 12.sp,
-                                        color = LinearColors.TextMuted,
-                                        lineHeight = 17.sp
-                                    )
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(statusBg)
-                                    .padding(horizontal = 9.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(statusColor)
-                                )
-                                Text(
-                                    text = statusLabel,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = statusColor
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(14.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            SettingsSecondaryButton(
-                                label = "请求权限",
-                                icon = Icons.Rounded.VerifiedUser,
-                                onClick = onRequestPermission,
-                                modifier = Modifier.weight(1f)
-                            )
-                            SettingsSecondaryButton(
-                                label = "打开系统设置",
-                                icon = Icons.Rounded.Settings,
-                                onClick = onOpenSettings,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-
-                        Spacer(Modifier.height(12.dp))
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color.Black.copy(alpha = 0.025f))
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = "移动和删除照片会使用 Android 系统确认流程，不申请文件管理权限。",
-                                fontSize = 11.5.sp,
-                                lineHeight = 17.sp,
-                                color = LinearColors.TextMuted
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(22.dp))
-
-                Text(
-                    text = "远程同步",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.2.sp,
-                    color = LinearColors.TextMuted,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 10.dp)
-                )
-
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .shadow(
-                            elevation = 6.dp,
-                            shape = cardShape,
-                            ambientColor = Color.Black.copy(alpha = 0.04f),
-                            spotColor = Color.Black.copy(alpha = 0.05f)
-                        )
-                        .clip(cardShape)
-                        .clickable(onClick = onOpenSyncSettings),
-                    shape = cardShape,
-                    color = LinearColors.CardBg,
-                    border = BorderStroke(1.dp, LinearColors.CardBorder)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 15.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(11.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(LinearColors.AccentLight),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Sync,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                    tint = LinearColors.Accent
-                                )
-                            }
-                            Column {
-                                Text(
-                                    text = "同步设置",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = LinearColors.TextMain
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = "管理 SMB / FTP 账号、同步规则与回收站",
-                                    fontSize = 12.sp,
-                                    color = LinearColors.TextMuted
-                                )
-                            }
-                        }
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = LinearColors.TextPlaceholder
-                        )
-                    }
-                }
-            }
+            SlideText(badge, 10.5, 650, tone, Modifier.background(when {
+                warm -> Ink.AccentLight; good -> Ink.SuccessBg; else -> Ink.BadgeBg
+            }, CircleShape).padding(8.dp, 3.dp))
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            SlideText(title, 14, 650, height = 17.5, lines = 2)
+            SlideText(detail, 11.5, color = Ink.TextPlaceholder, lines = 2)
         }
     }
 }
 
 @Composable
-private fun SettingsSecondaryButton(
-    label: String,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+private fun RowScope.PreferenceTitle(icon: ImageVector, label: String, detail: String) {
+    Box(Modifier.size(34.dp).background(Ink.Accent.copy(alpha = .09f), RoundedCornerShape(10.dp)), Alignment.Center) {
+        Icon(icon, null, Modifier.size(18.dp), Ink.AccentText)
+    }
+    Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
+        SlideText(label, 14, 600, lines = 2)
+        SlideText(detail, 11.5, color = Ink.TextPlaceholder, lines = 2)
+    }
+}
+
+@Composable
+private fun SafetyCard(
+    settings: SyncSafetySettings,
+    count: Int,
+    onChange: (SyncSafetySettings) -> Unit,
+    onTrash: () -> Unit
 ) {
-    val shape = RoundedCornerShape(10.dp)
-    Surface(
-        modifier = modifier
-            .shadow(
-                elevation = 3.dp,
-                shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.03f),
-                spotColor = Color.Black.copy(alpha = 0.04f)
-            )
-            .clip(shape)
-            .clickable(onClick = onClick),
-        shape = shape,
-        color = Color.White,
-        border = BorderStroke(1.dp, LinearColors.CardBorder)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(15.dp),
-                tint = LinearColors.TextMain
-            )
-            Spacer(Modifier.size(6.dp))
-            Text(
-                text = label,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = LinearColors.TextMain
-            )
+    val enabled = settings.deletionGuardEnabled
+    Column(Modifier.fillMaxWidth().slideSurface(18.dp).padding(17.dp, 15.dp)) {
+        Row(Modifier.fillMaxWidth().toggleable(enabled, role = Role.Switch) {
+            onChange(settings.copy(deletionGuardEnabled = it))
+        }, Arrangement.spacedBy(11.dp), Alignment.CenterVertically) {
+            PreferenceTitle(SlideIcons.Protection, "删除保护与回收", "批量删除前暂停，手动上传并回收原图除外")
+            SlideSwitch(enabled)
+        }
+        if (enabled) {
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp), Arrangement.spacedBy(8.dp)) {
+                Stepper("单次回收上限", settings.maxDeleteCount, SyncSafetySettings.MAX_DELETE_COUNT, " 个") {
+                    onChange(settings.copy(maxDeleteCount = it))
+                }
+                Stepper("单相册比例上限", settings.maxDeletePercent, SyncSafetySettings.MAX_DELETE_PERCENT, "%") {
+                    onChange(settings.copy(maxDeletePercent = it))
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 6.dp), Arrangement.SpaceBetween) {
+            SlideText("回收内容保留期", 11.5, color = Ink.TextPlaceholder)
+            SlideText("NAS / 本地目录", 11.5, color = Ink.TextPlaceholder)
+        }
+        Row(Modifier.fillMaxWidth().background(Color(0x0C171717), RoundedCornerShape(11.dp)).padding(3.dp),
+            Arrangement.spacedBy(3.dp)) {
+            SyncTrashRetention.entries.forEach { retention ->
+                val selected = settings.trashRetention == retention
+                val shape = RoundedCornerShape(8.dp)
+                SlideText(retention.displayLabel(), 12, if (selected) 650 else 500, if (selected) Ink.AccentText else Ink.TextMuted,
+                    Modifier.weight(1f).shadow(if (selected) 1.dp else 0.dp, shape).clip(shape)
+                        .background(if (selected) Color.White else Color.Transparent)
+                        .clickable(role = Role.RadioButton) { if (!selected) onChange(settings.copy(trashRetention = retention)) }
+                        .semantics { this.selected = selected }.padding(vertical = 6.dp), align = TextAlign.Center)
+            }
+        }
+        SlideDivider(Modifier.padding(top = 12.dp))
+        Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onTrash).padding(top = 11.dp),
+            Arrangement.spacedBy(7.dp), Alignment.CenterVertically) {
+            Icon(SlideIcons.Bin, null, Modifier.size(15.dp), Ink.TextMuted)
+            SlideText("同步回收站", 13, 500, Ink.SoftInk, Modifier.weight(1f))
+            SlideText("$count 项", 12, 600, Ink.AccentText)
+            Icon(SlideIcons.Chevron, null, Modifier.size(14.dp), Color(0xFFB4B4BA))
         }
     }
 }
 
-private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+@Composable
+private fun RowScope.Stepper(title: String, value: Int, max: Int, unit: String, change: (Int) -> Unit) {
+    Column(Modifier.weight(1f).slideSurface(13.dp, Ink.Background, Ink.CardBorder).padding(11.dp, 11.dp, 11.dp, 10.dp)) {
+        SlideText(title, 11, 500, Ink.TextMuted, lines = 2)
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            StepButton("−", "减少$title", value > 0) { change((value - 5).coerceAtLeast(0)) }
+            SlideText("$value$unit", 14, 650, modifier = Modifier.weight(1f), align = TextAlign.Center)
+            StepButton("+", "增加$title", value < max) { change((value + 5).coerceAtMost(max)) }
+        }
+    }
+}
+
+@Composable
+private fun StepButton(label: String, description: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(Modifier.size(26.dp).slideSurface(8.dp, Color.White, Color(0x17171717))
+        .semantics { contentDescription = description }.clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        Alignment.Center) {
+        SlideText(label, 15, color = if (enabled) Color(0xFF52525B) else Color.LightGray)
+    }
+}

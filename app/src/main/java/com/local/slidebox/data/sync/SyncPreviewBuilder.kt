@@ -13,9 +13,13 @@ object SyncPreviewBuilder {
             accountId = scopedAccountId(rules),
             targetId = scopedTargetId(rules),
             summary = plan.summary,
+            operations = plan.operations,
+            reviewedAlbums = plan.reviewedAlbums,
+            skippedFiles = plan.skippedFiles,
+            screenshotsToReview = plan.screenshotsToReview,
             warnings = plan.warnings + listOfNotNull(deletionGuard.warningText()),
             errors = plan.errors.map { it.format() },
-            conflictItems = plan.operations
+            conflictItems = plan.oneWayConflicts + plan.operations
                 .asSequence()
                 .filter { it.type == SyncOperationType.CONFLICT_COPY }
                 .map { operation ->

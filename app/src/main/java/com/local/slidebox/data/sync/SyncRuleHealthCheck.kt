@@ -6,6 +6,8 @@ data class SyncRuleHealthCheck(
 )
 
 object SyncRuleHealthChecker {
+    internal const val ALBUM_MOVE_WARNING = "本地源文件只会在所有目标账号上传并校验成功后进入系统回收站"
+
     fun check(
         rule: SyncRule,
         accountName: String? = null,
@@ -13,6 +15,8 @@ object SyncRuleHealthChecker {
     ): SyncRuleHealthCheck {
         val warnings = mutableListOf<String>()
         val errors = mutableListOf<SyncPlanError>()
+
+        rule.validateOptions()?.let { errors += ruleError(rule, accountName, it) }
 
         when (rule.targetType) {
             SyncTargetType.ALBUM -> {
@@ -57,13 +61,9 @@ object SyncRuleHealthChecker {
             warnings += formatRuleWarning(rule, accountName, "远程源文件只会在本地写入并校验成功后进入远程回收目录")
         }
         if (rule.mode == SyncMode.PHONE_TO_REMOTE_MOVE) {
-            warnings += formatRuleWarning(rule, accountName, "本地源文件只会在所有目标账号上传并校验成功后进入系统回收站")
-        }
-        if (rule.mode == SyncMode.TWO_WAY) {
-            warnings += formatRuleWarning(rule, accountName, "双端冲突策略：${rule.conflictPolicy.toDisplayLabel()}")
-        }
-        if (rule.mode.isBackupMode()) {
-            warnings += formatRuleWarning(rule, accountName, "备份模式只复制新增或变化文件，不传播任何一侧的删除")
+            val message = if (rule.targetType == SyncTargetType.ALBUM) ALBUM_MOVE_WARNING
+                else "上传并校验成功后，手机源文件将移至该目录的同步回收站"
+            warnings += formatRuleWarning(rule, accountName, message)
         }
 
         return SyncRuleHealthCheck(

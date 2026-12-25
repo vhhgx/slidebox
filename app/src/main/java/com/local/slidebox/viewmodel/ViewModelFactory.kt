@@ -6,7 +6,6 @@ import com.local.slidebox.data.AlbumRepository
 import com.local.slidebox.data.MediaRepository
 import com.local.slidebox.data.SortHistoryRepository
 import com.local.slidebox.data.model.PhotoSourceType
-import com.local.slidebox.data.sync.SyncRepository
 
 class HomeViewModelFactory(
     private val mediaRepository: MediaRepository,
@@ -33,10 +32,10 @@ class SortViewModelFactory(
 
 class AlbumViewModelFactory(
     private val mediaRepository: MediaRepository,
-    private val syncRepository: SyncRepository? = null
+    private val albumRepository: AlbumRepository
 ) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         @Suppress("UNCHECKED_CAST")
-        return AlbumViewModel(mediaRepository, syncRepository) as T
+        return AlbumViewModel(mediaRepository, albumRepository) as T
     }
 }

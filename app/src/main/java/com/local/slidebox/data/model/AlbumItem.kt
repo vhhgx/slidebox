@@ -7,5 +7,7 @@ data class AlbumItem(
     val name: String,
     val relativePath: String,
     val photoCount: Int,
-    val coverUri: Uri?
+    val coverUri: Uri?,
+    val resident: Boolean = false,
+    val pinned: Boolean = false
 )

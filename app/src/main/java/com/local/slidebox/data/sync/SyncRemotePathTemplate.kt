@@ -5,7 +5,7 @@ import com.local.slidebox.data.sync.remote.hasUnsafeRemotePathSegments
 import java.time.LocalDate
 
 object SyncRemotePathTemplate {
-    private val tokenPattern = Regex("\\{([A-Za-z][A-Za-z0-9_]*)}")
+    private val tokenPattern = Regex("\\{([A-Za-z][A-Za-z0-9_]*)\\}")
     private val allowedTokens = setOf("album", "target", "account", "date")
 
     fun hasTemplate(path: String): Boolean = path.contains('{') || path.contains('}')

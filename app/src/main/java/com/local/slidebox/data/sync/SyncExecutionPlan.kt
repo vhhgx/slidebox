@@ -43,8 +43,23 @@ data class SyncOperation(
     val displayName: String,
     val size: Long,
     val sourceModifiedAt: Long? = null,
-    val prerequisiteOperationIds: Set<String> = emptySet()
+    val prerequisiteOperationIds: Set<String> = emptySet(),
+    val destinationSize: Long? = null,
+    val destinationModifiedAt: Long? = null,
+    val conflictPath: String? = null,
+    val replacedAlbumKey: String? = null
 )
+
+data class SyncSkipItem(val ruleId: String, val path: String, val size: Long, val reason: String)
+
+/**
+ * MediaStore identity from the original outbound album scan, including skipped photos.
+ * Used only in memory while a preview is open. A reused filename must not inherit approval.
+ */
+data class ReviewedAlbum(val idsByName: Map<String, Long>) {
+    internal fun matches(current: Map<String, Long>): Boolean =
+        idsByName.all { (name, id) -> current[name] == id }
+}
 
 data class SyncExecutionPlan(
     val operations: List<SyncOperation> = emptyList(),
@@ -52,9 +67,17 @@ data class SyncExecutionPlan(
     val errors: List<SyncPlanError> = emptyList(),
     val ruleModesById: Map<String, SyncMode> = emptyMap(),
     val protectedItemCount: Int = 0,
-    val protectedItemCountsByRule: Map<String, Int> = emptyMap()
+    val protectedItemCountsByRule: Map<String, Int> = emptyMap(),
+    val skippedFiles: List<SyncSkipItem> = emptyList(),
+    val ignoredTwoWayKeys: Map<String, Set<String>> = emptyMap(),
+    val oneWayConflicts: List<SyncConflictItem> = emptyList(),
+    val screenshotsToReview: Int = 0,
+    val reviewedAlbums: Map<String, ReviewedAlbum> = emptyMap(),
+    val deferredPhotos: Int = 0
 ) {
-    val summary: SyncPlanSummary = SyncPlanSummarizer.fromOperations(operations)
+    val summary: SyncPlanSummary = SyncPlanSummarizer.fromOperations(operations).let {
+        it.copy(skipped = skippedFiles.size, conflicts = it.conflicts + oneWayConflicts.size)
+    }
 }
 
 enum class SyncOperationStatus {
@@ -68,7 +91,8 @@ enum class SyncOperationStatus {
 data class SyncOperationResult(
     val operation: SyncOperation,
     val status: SyncOperationStatus,
-    val message: String? = null
+    val message: String? = null,
+    val verifiedDestinationTime: Long? = null
 )
 
 data class SyncPlanError(

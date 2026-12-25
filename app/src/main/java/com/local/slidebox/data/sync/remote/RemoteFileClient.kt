@@ -9,7 +9,28 @@ import java.io.InputStream
 interface RemoteFileClient {
     suspend fun testConnection(): Result<Unit>
     suspend fun listFiles(path: String): Result<List<RemoteFileEntry>>
+
+    /** Query one exact path. A network or permission error is not evidence that a file is absent. */
+    suspend fun fileEntry(path: String): Result<RemoteFileEntry?> {
+        remoteSyncFilePathSafetyFailure<RemoteFileEntry?>(path)?.let { return it }
+        val normalized = normalizeRemotePath(path)
+        return listFiles(normalized.substringBeforeLast('/').ifBlank { "/" }).mapCatching { entries ->
+            val matches = entries.filter { it.path.isNotBlank() && normalizeRemotePath(it.path) == normalized }
+            check(matches.size <= 1) { "远端返回了重复的目标文件" }
+            matches.singleOrNull()
+        }
+    }
+
+    /** Fetch only candidate paths. Missing entries are absent. Any inconclusive lookup fails the batch. */
+    suspend fun fileEntries(paths: List<String>): Result<List<RemoteFileEntry>> {
+        val found = ArrayList<RemoteFileEntry>()
+        for (path in paths) fileEntry(path).getOrElse { return Result.failure(it) }?.let(found::add)
+        return Result.success(found)
+    }
+
     suspend fun upload(path: String, input: InputStream, size: Long): Result<Unit>
+    suspend fun uploadReplacing(expected: RemoteFileEntry, input: InputStream, size: Long): Result<Unit> =
+        Result.failure(UnsupportedOperationException("该连接不支持安全替换"))
     suspend fun download(path: String): Result<InputStream>
     suspend fun ensureDirectory(path: String): Result<Unit>
     suspend fun probeTrashDirectory(path: String): Result<Unit> =
@@ -46,14 +67,17 @@ interface RemoteFileClient {
 
 data class RemoteTrashMoveResult(
     val originalPath: String,
-    val trashPath: String
+    val trashPath: String,
+    val size: Long,
+    val hash: String
 )
 
 data class RemoteTrashRestoreResult(
     val trashPath: String,
     val status: TrashRestoreStatus,
     val restoredPath: String? = null,
-    val replacedTrashPath: String? = null
+    val replacedTrashPath: String? = null,
+    val replacement: RemoteTrashMoveResult? = null
 )
 
 data class RemoteTrashRestoreTarget(

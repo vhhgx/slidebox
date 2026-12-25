@@ -43,6 +43,7 @@ data class SyncNotificationContent(
                 result.operationResults.count { it.status == SyncOperationStatus.PENDING_AUTHORIZATION }
             )
             val hasPendingAuthorization = pendingCount > 0 || result.pendingTrashIntent != null
+            val failures = result.operationResults.failureCount()
             val summary = result.summary.toSlashSeparatedText()
             val primary = result.message
                 ?.takeIf { it.isNotBlank() }
@@ -61,6 +62,12 @@ data class SyncNotificationContent(
                     kind = Kind.DELETION_REVIEW
                 )
 
+                hasPendingAuthorization && failures != null -> SyncNotificationContent(
+                    title = "${failures.label} · 待确认回收",
+                    body = "有 ${pendingCount.coerceAtLeast(1)} 项待确认回收，请打开同步页。\n${failures.hint}",
+                    kind = Kind.PENDING_AUTHORIZATION
+                )
+
                 hasPendingAuthorization -> SyncNotificationContent(
                     title = "需要确认同步删除",
                     body = buildString {
@@ -71,6 +78,21 @@ data class SyncNotificationContent(
                         append(summary)
                     }.trimToNotificationLimit(),
                     kind = Kind.PENDING_AUTHORIZATION
+                )
+
+                failures != null && result.status == SyncRunStatus.FAILED -> SyncNotificationContent(
+                    title = if (result.hasCompletedWork) "同步部分完成 · ${failures.label}" else "同步失败 · ${failures.label}",
+                    body = with(result.summary) {
+                        failures.summary(uploads, downloads, localTrash + remoteTrash) +
+                            "\n${failures.hint}。打开同步页查看详情。"
+                    },
+                    kind = Kind.FAILED
+                )
+
+                result.status == SyncRunStatus.ORIGINALS_KEPT -> SyncNotificationContent(
+                    title = "已上传，保留原图",
+                    body = "已上传 ${result.summary.uploads} 项，已回收 ${result.summary.localTrash} 项。取消回收的原图仍在手机上。",
+                    kind = Kind.COMPLETED
                 )
 
                 result.status == SyncRunStatus.COMPLETED && hasVisibleChanges -> SyncNotificationContent(
@@ -124,8 +146,27 @@ data class SyncNotificationContent(
 class SyncNotificationNotifier(private val context: Context) {
     private val appContext = context.applicationContext
 
+    fun remind() {
+        notify(SyncNotificationContent("检查同步变化", "打开同步页，预览各条规则的文件变化。", SyncNotificationContent.Kind.COMPLETED))
+    }
+
     fun notify(result: SyncRunResult) {
         SyncNotificationContent.from(result)?.let(::notify)
+    }
+
+    fun notifyManual(result: SyncRunResult) {
+        if (result.message == "同步已取消") return
+        val content = SyncNotificationContent.from(result) ?: return
+        // A device can be locked when the notification arrives. Leave file names, paths and
+        // server diagnostics behind the application's sync screen / PIN.
+        val safe = when {
+            content.kind == SyncNotificationContent.Kind.FAILED && result.operationResults.none { it.status == SyncOperationStatus.FAILED } ->
+                content.copy(body = syncFailureHint(result.errors.firstOrNull() ?: result.message))
+            content.kind == SyncNotificationContent.Kind.DELETION_REVIEW ->
+                content.copy(body = "打开同步页查看待确认的操作")
+            else -> content
+        }
+        notify(safe, manual = true)
     }
 
     fun notifyCleanup(result: SyncTrashCleanupResult) {
@@ -145,7 +186,7 @@ class SyncNotificationNotifier(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun notify(content: SyncNotificationContent) {
+    private fun notify(content: SyncNotificationContent, manual: Boolean = false) {
         if (!canPostNotifications()) return
         runCatching {
             ensureChannels()
@@ -161,6 +202,7 @@ class SyncNotificationNotifier(private val context: Context) {
                 .setContentText(content.body.lineSequence().firstOrNull().orEmpty())
                 .setStyle(NotificationCompat.BigTextStyle().bigText(content.body))
                 .setAutoCancel(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setCategory(
                     when (content.kind) {
                         SyncNotificationContent.Kind.FAILED,
@@ -198,7 +240,7 @@ class SyncNotificationNotifier(private val context: Context) {
                 SyncNotificationContent.Kind.CLEANUP_FAILED -> CLEANUP_NOTIFICATION_ID
                 else -> NOTIFICATION_ID
             }
-            NotificationManagerCompat.from(appContext).notify(notificationId, builder.build())
+            NotificationManagerCompat.from(appContext).notify(if (manual) MANUAL_ID else notificationId, builder.build())
         }.onFailure { error ->
             // Notification delivery must never make a sync Worker fail. In particular,
             // OEM notification implementations may still throw after the permission check.
@@ -222,7 +264,6 @@ class SyncNotificationNotifier(private val context: Context) {
     }
 
     private fun ensureChannels() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = appContext.getSystemService(NotificationManager::class.java) ?: return
         if (manager.getNotificationChannel(CHANNEL_ID) == null) {
             manager.createNotificationChannel(
@@ -250,7 +291,7 @@ class SyncNotificationNotifier(private val context: Context) {
 
     private fun launchIntent(): Intent =
         Intent(appContext, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra(MainActivity.EXTRA_OPEN_SYNC_SETTINGS, true)
         }
 
@@ -261,6 +302,7 @@ class SyncNotificationNotifier(private val context: Context) {
         const val CHANNEL_ID = "sync_results"
         const val SAFETY_CHANNEL_ID = "sync_safety"
         const val NOTIFICATION_ID = 4_201
+        const val MANUAL_ID = 4_205
         const val SAFETY_NOTIFICATION_ID = 4_203
         const val CLEANUP_NOTIFICATION_ID = 4_204
         private const val REQUEST_CODE = 4_202
