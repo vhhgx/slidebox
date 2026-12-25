@@ -16,6 +16,7 @@ import com.local.slidebox.data.model.MediaOperationResult
 import com.local.slidebox.data.model.PhotoItem
 import com.local.slidebox.data.screenshots.ScreenshotArchive
 import com.local.slidebox.data.screenshots.ScreenshotConfig
+import com.local.slidebox.data.screenshots.ScreenshotPolicy
 import com.local.slidebox.data.sync.*
 import com.local.slidebox.data.sync.remote.*
 import com.local.slidebox.data.sync.security.EncryptedCopy
@@ -116,11 +117,19 @@ class BackupFlowTest {
     @Test fun keptAndArchivedShotsAreSeparatedAndSameFolderIsNotUploadedTwice() = runBlocking {
         val keep = add("Screenshot_01.png")
         val copy = add("Screenshot_02.png")
-        val cfg = ScreenshotConfig(enabled = true, accountId = "qa", remoteDirectory = "/qa")
+        val destination = requireNotNull(repo.accountById("qa"))
+        var cfg = ScreenshotConfig(enabled = true, accountId = destination.id, remoteDirectory = "/qa")
         val dao = db.screenshots()
-        val archive = ScreenshotArchive(app, dao, { cfg }, { _, uri -> uri.lastPathSegment == copy.id.toString() }, { remote })
+        val archive = ScreenshotArchive(
+            app, dao, { cfg }, { _, uri -> uri.lastPathSegment == copy.id.toString() },
+            client = { remote }, account = repo::accountById
+        )
         suspend fun analyze(p: PhotoItem) = archive.process(cfg,
             ScreenshotItem(p.id, p.dateAdded, ScreenshotItem.FAILED), p.size, "image/png").also { dao.save(it) }
+        val denied = runCatching { analyze(copy) }.exceptionOrNull()
+        assertTrue(denied is IllegalStateException && denied.message?.contains("重新确认") == true)
+        assertTrue(remote.files.isEmpty())
+        cfg = cfg.copy(confirmedTarget = ScreenshotPolicy.targetKey(destination, cfg.remoteDirectory))
         assertEquals(ScreenshotItem.KEPT, analyze(keep).status)
         assertTrue(remote.files.isEmpty())
         val copied = analyze(copy)
