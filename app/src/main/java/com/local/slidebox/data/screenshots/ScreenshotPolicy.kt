@@ -1,5 +1,8 @@
 package com.local.slidebox.data.screenshots
 
+import com.local.slidebox.data.sync.SyncAccount
+import com.local.slidebox.data.sync.SyncContentHasher
+import com.local.slidebox.data.sync.SyncRemoteEndpointIdentity
 import java.net.URI
 
 data class ScreenshotConfig(
@@ -14,10 +17,31 @@ data class ScreenshotConfig(
     val firstId: Long = 0,
     val since: Long = 0,
     val revision: String = "",
-    val customApi: Boolean = false
-)
+    val customApi: Boolean = false,
+    val confirmedTarget: String = ""
+) {
+    val activeRemoteAccountId: String?
+        get() = accountId.takeIf { enabled && it.isNotBlank() }
+
+    val canSchedule: Boolean
+        get() = enabled && (accountId.isEmpty() || confirmedTarget.isNotEmpty())
+
+    fun matchesTarget(account: SyncAccount?): Boolean =
+        account != null && accountId.isNotBlank() && account.id == accountId &&
+            confirmedTarget.isNotEmpty() && confirmedTarget == ScreenshotPolicy.targetKey(account, remoteDirectory)
+}
 
 object ScreenshotPolicy {
+    fun targetKey(account: SyncAccount, directory: String): String {
+        val endpoint = SyncRemoteEndpointIdentity.from(account)
+        // Length prefixes keep field boundaries unambiguous even for URLs and paths.
+        val fields = listOf(
+            account.id, endpoint.protocol.name, endpoint.host, endpoint.port.toString(),
+            endpoint.share.orEmpty(), endpoint.domain.orEmpty(), endpoint.username, directory.trim()
+        )
+        return fields.joinToString("") { "${it.length}:$it" }.byteInputStream().use(SyncContentHasher::sha256)
+    }
+
     private val folder = Regex("screenshots?|screen[ _-]?captures?|截屏|屏幕截图|截图|螢幕截圖|螢幕快照", RegexOption.IGNORE_CASE)
     private val prefix = Regex("^(screen[ _-]?shot|screen[ _-]?capture|截屏|截图|屏幕截图|螢幕截圖|螢幕快照)([ _.-]|[0-9])", RegexOption.IGNORE_CASE)
 

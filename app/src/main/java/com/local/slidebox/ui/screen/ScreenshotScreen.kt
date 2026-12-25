@@ -73,7 +73,7 @@ internal fun ScreenshotScreen(
     val selected = accounts.firstOrNull { it.id == cfg.accountId }
     var busy by remember { mutableStateOf(false) }
     var browsing by remember { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf(false) }
+    var confirmation by remember { mutableStateOf<ScreenshotConfig?>(null) }
     var clear by remember { mutableStateOf(false) }
     var trashId by rememberSaveable { mutableStateOf<Long?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -95,7 +95,7 @@ internal fun ScreenshotScreen(
                 block()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                confirm = false
+                confirmation = null
                 val reason = e.message?.takeIf { it.firstOrNull()?.code in 0x4e00..0x9fff }
                 error = reason ?: "操作失败，请检查接口、网络或目录权限。原图已保留。"
             } finally { busy = false }
@@ -147,28 +147,50 @@ internal fun ScreenshotScreen(
         }
         return
     }
-    if (confirm) {
-        SlideSheet("允许分析新截图？", { if (!busy) confirm = false }, dock = {
-            SlideButton("取消", primary = false, enabled = !busy) { confirm = false }
-            SlideButton("同意并开启", Modifier.weight(1f), enabled = !busy) {
+    val draft = confirmation
+    if (draft != null) {
+        val remote = draft.accountId.isNotEmpty()
+        val destination = selected?.takeIf { remote && access.open && draft.matchesTarget(it) }
+        var approved by remember(draft, destination != null) { mutableStateOf(false) }
+        SlideSheet("允许分析新截图？", { if (!busy) confirmation = null }, dock = {
+            SlideButton("取消", primary = false, enabled = !busy) { confirmation = null }
+            SlideButton("同意并开启", Modifier.weight(1f), enabled = !busy && (!remote || (destination != null && approved))) {
                 runAction {
-                    if (nas) check(selected != null && access.open) { "请选择远端账号" }
-                    val draft = if (nas) cfg.copy(tree = "") else cfg.copy(accountId = "")
-                    withContext(Dispatchers.IO) { store.save(draft.copy(enabled = true), form.secret) }
+                    withContext(Dispatchers.IO) { store.save(draft, form.secret) }
                     form.settings = store.current()
                     form.secret = ""
-                    confirm = false
+                    confirmation = null
                     message = "已保存，将从现在开始处理新截图"
                     if (Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
         }) {
-            SlideNotice("新截图的压缩预览将自动发送到 ${Uri.parse(cfg.endpoint).host.orEmpty()}。截图可能包含聊天、验证码或付款信息，分析可能产生接口费用。", true)
+            SlideNotice("新截图的压缩预览将自动发送到 ${Uri.parse(draft.endpoint).host.orEmpty()}。截图可能包含聊天、验证码或付款信息，分析可能产生接口费用。", true)
+            if (destination != null) {
+                val endpoint = SyncRemoteEndpointIdentity.from(destination)
+                SlideNotice(buildString {
+                    append("需归档的截图原图将自动上传至 ${destination.name}\n")
+                    append("${endpoint.protocol.name} · ${endpoint.host} · 端口 ${endpoint.port}\n")
+                    endpoint.share?.let { append("共享 $it\n") }
+                    endpoint.domain?.let { append("域 $it\n") }
+                    append("用户 ${endpoint.username}\n目录 ${draft.remoteDirectory.trim()}")
+                })
+                OptionsGrid(1, columns = 1) {
+                    ConditionTile("确认远端归档目标", "允许将原图上传至上述账号和目录", approved) {
+                        if (!busy) approved = it
+                    }
+                }
+            } else if (remote) {
+                SlideNotice("远端账号已变更或不可用，请返回重新选择并确认目标。", true)
+            }
             Hint("仅归档模型明确判定的图片。校验副本后，需在这里点「确认回收」才会回收原图。")
         }
         return
     }
     val expanded = form.expanded
+    val saved = remember(cfg.revision) { store.current() }
+    val paused = saved.activeRemoteAccountId != null &&
+        !saved.matchesTarget(accounts.singleOrNull { it.id == saved.accountId })
     SlideSheet("AI 截图归档", { if (!busy) back() }, scrollable = false, dock = if (!expanded) null else ({
         SlideButton("测试连接", primary = false, enabled = !busy) {
             runAction {
@@ -180,15 +202,22 @@ internal fun ScreenshotScreen(
             icon = SlideIcons.Check, enabled = !busy && hasPermission) {
             runAction {
                 ScreenshotPolicy.endpoint(cfg.endpoint, cfg.customApi)
-                if (nas) check(access.open && selected != null) { "请选择远端账号" }
-                else check(cfg.tree.isNotBlank()) { "请选择归档目录" }
-                withContext(Dispatchers.IO) { store.credentials(cfg, form.secret) }
-                confirm = true
+                val candidate = if (nas) {
+                    check(access.open && selected != null) { "请选择远端账号" }
+                    cfg.copy(enabled = true, tree = "",
+                        confirmedTarget = ScreenshotPolicy.targetKey(selected, cfg.remoteDirectory))
+                } else {
+                    check(cfg.tree.isNotBlank()) { "请选择归档目录" }
+                    cfg.copy(enabled = true, accountId = "", confirmedTarget = "")
+                }
+                withContext(Dispatchers.IO) { store.credentials(candidate, form.secret) }
+                confirmation = candidate
             }
         }
     })) {
         error?.let { SlideNotice(it, true) }
         message?.let { SlideNotice(it) }
+        if (paused) SlideNotice("截图分析和归档已暂停。请重新选择归档目标并保存，确认后只处理新截图。", true)
         LazyColumn(Modifier.fillMaxWidth().weight(1f, false)) {
             item {
                 OptionsGrid(1, columns = 1) {
@@ -289,7 +318,7 @@ internal fun ScreenshotScreen(
                 }
                 Hint(if (Build.VERSION.SDK_INT < 30) "Android 10 不支持系统回收站，只复制，不删除。"
                     else "保留的截图留在原相册。分析或归档失败时保留原图，后台处理可能延迟。")
-                if (cfg.enabled && hasPermission) TextLink("立即检查", SlideIcons.Refresh) {
+                if (cfg.enabled && !paused && hasPermission) TextLink("立即检查", SlideIcons.Refresh) {
                     ScreenshotScheduler.scan(app)
                     message = "已安排检查开启后新增的截图"
                 }
@@ -310,7 +339,7 @@ internal fun ScreenshotScreen(
                 }
                 SlideGroup {
                     ShotRow(item, text, syncDate(item.added * 1000))
-                    if (item.status == ScreenshotItem.FAILED && cfg.enabled &&
+                    if (item.status == ScreenshotItem.FAILED && cfg.enabled && !paused &&
                         (item.added > cfg.since || (item.added == cfg.since && item.mediaId > cfg.firstId))) {
                         SlideRow("重试", icon = SlideIcons.Refresh, enabled = !busy) {
                             runAction {

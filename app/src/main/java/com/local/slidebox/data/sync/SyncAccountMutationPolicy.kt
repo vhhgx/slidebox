@@ -30,11 +30,17 @@ data class SyncRemoteEndpointIdentity(
 }
 
 object SyncAccountMutationPolicy {
+    fun screenshotBlockingReason(accountId: String, screenshotAccountId: String?): String? =
+        if (accountId == screenshotAccountId) {
+            "截图归档正在使用该账号，请先关闭截图归档或保存其他归档目标，再修改服务器身份或删除账号"
+        } else null
+
     fun blockingReason(
         existing: SyncAccount,
         proposed: SyncAccount,
         rules: List<SyncRule>,
-        protectedRemoteTrashCount: Int
+        protectedRemoteTrashCount: Int,
+        screenshotAccountId: String? = null
     ): String? {
         val endpointChanged = SyncRemoteEndpointIdentity.from(existing) !=
             SyncRemoteEndpointIdentity.from(proposed)
@@ -43,6 +49,9 @@ object SyncAccountMutationPolicy {
         }
         if (endpointChanged && rules.isNotEmpty()) {
             return "该账号已有同步规则；请先删除这些规则，再修改服务器、共享、域或用户名"
+        }
+        if (endpointChanged) {
+            screenshotBlockingReason(existing.id, screenshotAccountId)?.let { return it }
         }
         val accountNameChangesResolvedPaths = existing.name.trim() != proposed.name.trim() &&
             rules.any { it.remotePath.contains("{account}") }

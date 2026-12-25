@@ -54,7 +54,7 @@ object ScreenshotScheduler {
 
 class ScreenshotWakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        if (ScreenshotStore(applicationContext).current().enabled) {
+        if (ScreenshotStore(applicationContext).current().canSchedule) {
             if (ScreenshotScheduler.WATCH in tags) ScreenshotScheduler.watch(applicationContext)
             ScreenshotScheduler.scan(applicationContext)
         }

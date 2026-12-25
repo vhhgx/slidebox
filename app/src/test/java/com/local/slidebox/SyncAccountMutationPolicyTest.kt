@@ -1,5 +1,6 @@
 package com.local.slidebox
 
+import com.local.slidebox.data.screenshots.ScreenshotConfig
 import com.local.slidebox.data.sync.SyncAccount
 import com.local.slidebox.data.sync.SyncAccountDraft
 import com.local.slidebox.data.sync.SyncRemoteEndpointIdentity
@@ -16,6 +17,37 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SyncAccountMutationPolicyTest {
+    @Test
+    fun screenshotOnlyAccountCannotChangeIdentityOrBeDeleted() {
+        val existing = account()
+        val boundId = ScreenshotConfig(enabled = true, accountId = existing.id).activeRemoteAccountId
+        for (changed in listOf(
+            existing.copy(host = "other.local"), existing.copy(port = 1445),
+            existing.copy(protocol = SyncProtocol.FTP), existing.copy(share = "new"),
+            existing.copy(domain = "new"), existing.copy(username = "other")
+        )) {
+            assertNotNull(SyncAccountMutationPolicy.blockingReason(existing, changed, emptyList(), 0, boundId))
+        }
+        assertNotNull(SyncAccountMutationPolicy.screenshotBlockingReason(existing.id, boundId))
+        val rotated = existing.copy(name = "家庭", password = "new", defaultRemoteRoot = "/elsewhere")
+        assertNull(SyncAccountMutationPolicy.blockingReason(existing, rotated, emptyList(), 0, boundId))
+    }
+
+    @Test
+    fun disablingSwitchingToLocalOrRebindingReleasesTheOldAccount() {
+        val existing = account()
+        val enabled = ScreenshotConfig(enabled = true, accountId = existing.id)
+        val rebound = enabled.copy(accountId = "second")
+        for (config in listOf(enabled.copy(enabled = false), enabled.copy(accountId = ""), rebound)) {
+            val boundId = config.activeRemoteAccountId
+            assertNull(SyncAccountMutationPolicy.screenshotBlockingReason(existing.id, boundId))
+            assertNull(SyncAccountMutationPolicy.blockingReason(
+                existing, existing.copy(host = "new.local"), emptyList(), 0, boundId
+            ))
+        }
+        assertNotNull(SyncAccountMutationPolicy.screenshotBlockingReason("second", rebound.activeRemoteAccountId))
+    }
+
     @Test
     fun endpointChangeIsBlockedWhileRulesExist() {
         val existing = account()

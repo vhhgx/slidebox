@@ -24,6 +24,7 @@ import com.local.slidebox.data.db.toModel
 import com.local.slidebox.data.db.toOperationResult
 import com.local.slidebox.data.model.AlbumItem
 import com.local.slidebox.data.model.PhotoItem
+import com.local.slidebox.data.screenshots.ScreenshotStore
 import com.local.slidebox.data.syncKey
 import com.local.slidebox.data.sync.remote.RemoteClientFactory
 import com.local.slidebox.data.sync.remote.RemoteClientProvider
@@ -68,7 +69,7 @@ class SyncRepository(
     private val remoteClientFactory: RemoteClientProvider = RemoteClientFactory(),
     private val screenshotDao: com.local.slidebox.data.db.ScreenshotDao? = null,
     private val screenshotEnabled: () -> Boolean = {
-        com.local.slidebox.data.screenshots.ScreenshotStore(context).current().enabled
+        ScreenshotStore(context).current().enabled
     }
 ) {
     internal val manualSync by lazy { ManualSync(context.applicationContext as com.local.slidebox.PhotoSorterApp, this) }
@@ -78,6 +79,8 @@ class SyncRepository(
 
     private val cancelRequested = AtomicBoolean(false)
     private val syncInProgress = AtomicBoolean(false)
+    // Serialize account writes with the final target check and save in ScreenshotStore.
+    internal val accountMutationMutex = Mutex()
     private val mediaRestores = MediaRestoreRecovery(
         getById = trashDao::getById,
         save = trashDao::upsert,
@@ -91,6 +94,9 @@ class SyncRepository(
     val accounts: Flow<List<SyncAccount>> = accountDao.observeAccounts().map { rows ->
         rows.map { it.toModel(passwordCipher.decrypt(it.encryptedPassword)) }
     }.flowOn(Dispatchers.IO)
+
+    internal suspend fun accountById(id: String): SyncAccount? =
+        accountDao.getAccount(id)?.let { it.toModel(passwordCipher.decrypt(it.encryptedPassword)) }
 
     val storedTargets: Flow<List<SyncTarget>> = targetDao.observeTargets().map { rows -> rows.map { it.toModel() } }
     val rules: Flow<List<SyncRule>> = ruleDao.observeRules().map { rows -> rows.map { it.toModel() } }
@@ -182,20 +188,23 @@ class SyncRepository(
             val now = System.currentTimeMillis()
             val existingRow = draft.id?.let { accountDao.getAccount(it) }
             val account = draft.toAccount(now, existingRow?.createdAt ?: now)
-            if (existingRow != null) {
-                val existing = existingRow.toModel(passwordCipher.decrypt(existingRow.encryptedPassword))
-                val accountRules = ruleDao.getRulesForAccount(existing.id).map { it.toModel() }
-                val protectedTrashCount = trashDao.countProtectedRemoteTrash(existing.id)
-                SyncAccountMutationPolicy.blockingReason(
-                    existing = existing,
-                    proposed = account,
-                    rules = accountRules,
-                    protectedRemoteTrashCount = protectedTrashCount
-                )?.let { message ->
-                    return@withContext Result.failure(IllegalStateException(message))
+            accountMutationMutex.withLock {
+                val screenshotId = ScreenshotStore(context).current().activeRemoteAccountId
+                val reason = if (existingRow != null) {
+                    val existing = existingRow.toModel(passwordCipher.decrypt(existingRow.encryptedPassword))
+                    SyncAccountMutationPolicy.blockingReason(
+                        existing = existing,
+                        proposed = account,
+                        rules = ruleDao.getRulesForAccount(existing.id).map { it.toModel() },
+                        protectedRemoteTrashCount = trashDao.countProtectedRemoteTrash(existing.id),
+                        screenshotAccountId = screenshotId
+                    )
+                } else {
+                    SyncAccountMutationPolicy.screenshotBlockingReason(account.id, screenshotId)
                 }
+                if (reason != null) return@withContext Result.failure(IllegalStateException(reason))
+                accountDao.upsert(account.toEntity(passwordCipher.encrypt(account.password)))
             }
-            accountDao.upsert(account.toEntity(passwordCipher.encrypt(account.password)))
             remoteFileCache.invalidateAccount(account.id)
             Result.success(account)
         } finally {
@@ -216,7 +225,13 @@ class SyncRepository(
             }
             accountDao.getAccount(accountId)
                 ?: return@withContext Result.failure(IllegalArgumentException("同步账号不存在"))
-            accountDao.deleteCascade(accountId)
+            accountMutationMutex.withLock {
+                val screenshotId = ScreenshotStore(context).current().activeRemoteAccountId
+                SyncAccountMutationPolicy.screenshotBlockingReason(accountId, screenshotId)?.let { reason ->
+                    return@withContext Result.failure(IllegalStateException(reason))
+                }
+                accountDao.deleteCascade(accountId)
+            }
             remoteFileCache.invalidateAccount(accountId)
             Result.success(Unit)
         } finally {
