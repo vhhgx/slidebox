@@ -1049,7 +1049,16 @@ class SyncRepository(
                 SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL -> retryDownload(operation, rule, plan, operationResults, errors)
                 SyncOperationType.TRASH_LOCAL -> retryLocalTrash(operation, rule, plan, operationResults, errors)
                 SyncOperationType.TRASH_REMOTE -> retryRemoteTrash(operation, rule, plan, operationResults, errors)
-                SyncOperationType.WRITE_SNAPSHOT -> commitCurrentSnapshot(rule, plan, operationResults, errors)
+                SyncOperationType.WRITE_SNAPSHOT -> {
+                    // Retry records have no planned versions for skipped two-way files.
+                    if (rule.mode == SyncMode.TWO_WAY) {
+                        val message = formatRuleError(rule, "双向同步快照需要重新规划，已保留旧快照，请重新同步")
+                        errors += message
+                        recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, message)
+                    } else {
+                        commitCurrentSnapshot(rule, plan, operationResults, errors)
+                    }
+                }
                 SyncOperationType.CONFLICT_COPY -> recordRetryOperationResult(
                     plan,
                     operationResults,
@@ -1291,7 +1300,7 @@ class SyncRepository(
             val executionRules = resolveRulesForExecution(rules)
             SyncPreviewBuilder.fromPlan(
                 rules = rules,
-                plan = buildExecutionPlan(executionRules, conflictPolicies),
+                plan = buildExecutionPlan(executionRules, conflictPolicies).plan,
                 safetySettings = SyncSafetyPreferences.get(context),
                 conflictPolicies = conflictPolicies
             )
@@ -1312,10 +1321,16 @@ class SyncRepository(
         ).getOrNull()?.let { resolvedPath -> rule.copy(remotePath = resolvedPath) } ?: rule
     }
 
+    private data class PlannedSync(
+        val plan: SyncExecutionPlan,
+        val snapshotGuards: Map<String, TwoWaySnapshotGuard>
+    )
+
     private suspend fun buildExecutionPlan(
         rules: List<SyncRule>,
         conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap()
-    ): SyncExecutionPlan {
+    ): PlannedSync {
+        val snapshotGuards = mutableMapOf<String, TwoWaySnapshotGuard>()
         val operations = mutableListOf<SyncOperation>()
         val warnings = mutableListOf<String>()
         val errors = mutableListOf<SyncPlanError>()
@@ -1541,6 +1556,8 @@ class SyncRepository(
                     }
                 }
                 SyncMode.TWO_WAY -> {
+                    val guard = TwoWaySnapshotGuard(rule.targetType)
+                    snapshotGuards[rule.id] = guard
                     val processedKeys = mutableSetOf<String>()
                     var conflictsForRule = 0
                     previous.forEach { (oldKey, oldState) ->
@@ -1593,12 +1610,11 @@ class SyncRepository(
                                 sourceModifiedAt = localInfo.modifiedAt
                             )
                             localInfo == null && remoteInfo != null && old != null -> operations += planRemoteTrash(rule, remoteInfo)
-                            localInfo != null && remoteInfo != null -> when (SyncChangePlanner.decide(
-                                targetType = rule.targetType,
+                            localInfo != null && remoteInfo != null -> when (guard.planFile(
+                                key = key,
                                 localSize = localInfo.size,
                                 localModifiedAt = localInfo.modifiedAt,
-                                remoteSize = remoteInfo.size,
-                                remoteModifiedAt = remoteInfo.modifiedAt,
+                                remote = remoteInfo,
                                 oldSize = old?.size,
                                 oldModifiedAt = old?.modifiedAt
                             )) {
@@ -1699,7 +1715,7 @@ class SyncRepository(
             ruleById = ruleById,
             supportsRecoverableLocalMediaTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         )
-        return SyncExecutionPlan(
+        val plan = SyncExecutionPlan(
             operations = operations,
             warnings = warnings,
             errors = errors,
@@ -1707,6 +1723,7 @@ class SyncRepository(
             protectedItemCount = protectedItemCountsByRule.values.sum(),
             protectedItemCountsByRule = protectedItemCountsByRule
         )
+        return PlannedSync(plan, snapshotGuards)
     }
 
     private fun updateNoRuleFailureProgress(targetName: String, message: String) {
@@ -3055,8 +3072,8 @@ class SyncRepository(
             totalBytes = 0L,
             currentFileName = "正在生成同步计划"
         )
-        val plan = try {
-                buildExecutionPlan(rules, conflictPolicies)
+        val (plan, snapshotGuards) = try {
+            buildExecutionPlan(rules, conflictPolicies)
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
             val message = unexpectedErrorMessage("生成同步计划失败", error)
@@ -3246,7 +3263,10 @@ class SyncRepository(
                         remoteTrash += result.remoteTrash
                     }
                     SyncMode.TWO_WAY -> {
-                        val result = syncTwoWay(rule, client, errors, plan, operationResults, conflictPolicies, logId)
+                        val result = syncTwoWay(
+                            rule, client, errors, plan, operationResults, conflictPolicies, logId,
+                            snapshotGuards.getValue(rule.id)
+                        )
                         uploads += result.summary.uploads
                         downloads += result.summary.downloads
                         localTrash += result.summary.localTrash
@@ -3894,7 +3914,8 @@ class SyncRepository(
         plan: SyncExecutionPlan,
         operationResults: MutableList<SyncOperationResult>,
         conflictPolicies: Map<String, SyncConflictPolicy>,
-        logId: String
+        logId: String,
+        guard: TwoWaySnapshotGuard
     ): SyncStepResult {
         val errorsBeforeRule = errors.size
         val previousIndex = SyncSnapshotIndex.build(
@@ -3906,13 +3927,31 @@ class SyncRepository(
         )
         val previous = previousIndex.primaryByKey
         val previousLookup = previousIndex.lookupByKey
-        val remoteFilesResult = remoteFilesForRule(rule, client)
+        // The planning cache cannot detect a remote edit made after the plan was built.
+        val remoteFilesResult = if (guard.hasSkippedFiles) {
+            SyncRemoteFileScanner.listFiles(client, rule.remotePath)
+        } else {
+            remoteFilesForRule(rule, client)
+        }
         if (remoteFilesResult.isFailure) {
             errors += formatRuleError(rule, remoteFilesResult.exceptionOrNull()?.message ?: "远程目录扫描失败：${rule.remotePath}")
             return SyncStepResult()
         }
         val remoteFiles = remoteFilesResult.getOrDefault(emptyList())
         val remoteByKey = remoteFiles.associateBy { relativeRemotePath(rule, it.path) }
+        fun <T> verifySkippedFiles(
+            localByKey: Map<String, T>,
+            size: (T) -> Long,
+            modifiedAt: (T) -> Long
+        ): Boolean = guard.canWriteSnapshot(localByKey, remoteByKey, size, modifiedAt) { key ->
+            val message = formatRuleError(rule, "计划生成后文件已变化，已保留旧快照，请重新同步：$key")
+            errors += message
+            recordOperationResult(
+                plan, operationResults, rule, SyncOperationType.WRITE_SNAPSHOT,
+                null, null, SyncOperationStatus.SKIPPED, message
+            )
+        }
+
         var uploads = 0
         var downloads = 0
         var localTrash = 0
@@ -3934,6 +3973,7 @@ class SyncRepository(
                         return SyncStepResult()
                     }
                     val localByKey = localFiles.associateBy { it.relativePath }
+                    if (!verifySkippedFiles(localByKey, { it.size }, { it.modifiedAt })) return SyncStepResult()
                     val processedKeys = mutableSetOf<String>()
                     previous.forEach { (oldKey, oldState) ->
                         if (isCancellationRequested(errors)) return@forEach
@@ -4062,6 +4102,10 @@ class SyncRepository(
                     if (!isCancellationRequested(errors)) {
                         localClient.scanFiles().fold(
                             onSuccess = { refreshedFiles ->
+                                if (guard.hasSkippedFiles) {
+                                    val refreshed = refreshedFiles.associateBy { it.relativePath }
+                                    if (!verifySkippedFiles(refreshed, { it.size }, { it.modifiedAt })) return@fold
+                                }
                                 refreshedFiles.forEach { local ->
                                     nextStates += syncState(rule.id, local.relativePath, childRemotePath(rule.remotePath, local.relativePath), local.name, local.size, local.modifiedAt, localEntryHash(localClient, local))
                                 }
@@ -4086,6 +4130,7 @@ class SyncRepository(
                     return SyncStepResult()
                 }
                 val localByKey = photos.associateBy { it.displayName }
+                if (!verifySkippedFiles(localByKey, { it.size }, { it.dateModified })) return SyncStepResult()
                     val processedKeys = mutableSetOf<String>()
                     val localTrashPhotos = mutableListOf<com.local.slidebox.data.model.PhotoItem>()
                     previous.forEach { (oldKey, oldState) ->
@@ -4799,6 +4844,57 @@ internal fun SyncTrashRecordEntity.blocksSyncForTrash(): Boolean = when (statusV
     // A failed check is retryable from the trash screen, with no dialog outstanding.
     SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION -> lastError.isNullOrBlank()
     else -> false
+}
+
+internal class TwoWaySnapshotGuard(private val targetType: SyncTargetType) {
+    private data class SkippedFile(
+        val key: String,
+        val localSize: Long,
+        val localModifiedAt: Long,
+        val remoteSize: Long,
+        val remoteModifiedAt: Long
+    )
+
+    private val skipped = mutableListOf<SkippedFile>()
+    val hasSkippedFiles: Boolean get() = skipped.isNotEmpty()
+
+    fun planFile(
+        key: String,
+        localSize: Long,
+        localModifiedAt: Long,
+        remote: RemoteFileEntry,
+        oldSize: Long?,
+        oldModifiedAt: Long?
+    ): SyncChangeDecision {
+        val decision = SyncChangePlanner.decide(
+            targetType, localSize, localModifiedAt, remote.size, remote.modifiedAt, oldSize, oldModifiedAt
+        )
+        if (decision == SyncChangeDecision.NONE) {
+            skipped += SkippedFile(key, localSize, localModifiedAt, remote.size, remote.modifiedAt)
+        }
+        return decision
+    }
+
+    fun <T> canWriteSnapshot(
+        localByKey: Map<String, T>,
+        remoteByKey: Map<String, RemoteFileEntry>,
+        size: (T) -> Long,
+        modifiedAt: (T) -> Long,
+        onChanged: (String) -> Unit
+    ): Boolean {
+        for (planned in skipped) {
+            val local = localByKey[planned.key]
+            val remote = remoteByKey[planned.key]
+            if (local == null || remote == null ||
+                size(local) != planned.localSize || modifiedAt(local) != planned.localModifiedAt ||
+                remote.size != planned.remoteSize || remote.modifiedAt != planned.remoteModifiedAt
+            ) {
+                onChanged(planned.key)
+                return false
+            }
+        }
+        return true
+    }
 }
 
 private data class LocalPreviewEntry(
