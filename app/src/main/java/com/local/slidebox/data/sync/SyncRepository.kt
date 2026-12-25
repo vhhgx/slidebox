@@ -4528,7 +4528,8 @@ class SyncRepository(
         return when {
             draft.name.isBlank() -> "账号名称不能为空"
             draft.host.isBlank() -> "服务器地址不能为空"
-            draft.port <= 0 -> "端口不正确"
+            draft.port !in 1..65535 -> "端口不正确"
+            !draft.credentialsMatch() -> "服务器或登录身份已变更，请重新输入密码"
             draft.username.isBlank() -> "用户名不能为空"
             draft.protocol == SyncProtocol.SMB && draft.share.isNullOrBlank() -> "SMB 共享名不能为空"
             defaultRootError != null -> defaultRootError

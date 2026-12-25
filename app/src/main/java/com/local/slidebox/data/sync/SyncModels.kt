@@ -161,8 +161,12 @@ data class SyncAccountDraft(
     val domain: String? = null,
     val username: String,
     val password: String,
+    val passwordEndpoint: SyncRemoteEndpointIdentity?,
     val defaultRemoteRoot: String? = null
-)
+) {
+    fun credentialsMatch(): Boolean =
+        passwordEndpoint != null && passwordEndpoint == SyncRemoteEndpointIdentity.from(this)
+}
 
 data class SyncRuleDraft(
     val accountId: String,

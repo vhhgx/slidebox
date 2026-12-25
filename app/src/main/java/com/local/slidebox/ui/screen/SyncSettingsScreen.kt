@@ -136,6 +136,7 @@ import com.local.slidebox.data.db.SyncLogEntity
 import com.local.slidebox.data.db.SyncTrashRecordEntity
 import com.local.slidebox.data.sync.SyncAccount
 import com.local.slidebox.data.sync.SyncAccountDraft
+import com.local.slidebox.data.sync.SyncRemoteEndpointIdentity
 import com.local.slidebox.data.sync.SyncConflictPolicy
 import com.local.slidebox.data.sync.SyncConflictItem
 import com.local.slidebox.data.sync.SyncDeletionApproval
@@ -1725,6 +1726,9 @@ private fun AccountEditorDialog(
     var domain by remember(account?.id) { mutableStateOf(account?.domain.orEmpty()) }
     var username by remember(account?.id) { mutableStateOf(account?.username.orEmpty()) }
     var password by remember(account?.id) { mutableStateOf(account?.password.orEmpty()) }
+    var passwordEndpoint by remember(account?.id) {
+        mutableStateOf(account?.let { SyncRemoteEndpointIdentity.from(it) })
+    }
     var remoteRoot by remember(account?.id) { mutableStateOf(account?.defaultRemoteRoot ?: "/") }
     var showPassword by remember(account?.id) { mutableStateOf(false) }
 
@@ -1735,13 +1739,22 @@ private fun AccountEditorDialog(
         name = name,
         protocol = protocol,
         host = host,
-        port = port.toIntOrNull() ?: if (protocol == SyncProtocol.SMB) 445 else 21,
+        port = port.toIntOrNull() ?: 0,
         share = share,
         domain = domain,
         username = username,
         password = password,
+        passwordEndpoint = passwordEndpoint,
         defaultRemoteRoot = remoteRoot
     )
+
+    fun clearStalePassword() {
+        if (!draft().credentialsMatch()) {
+            password = ""
+            passwordEndpoint = null
+            showPassword = false
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1833,6 +1846,7 @@ private fun AccountEditorDialog(
                         onClick = {
                             protocol = SyncProtocol.SMB
                             if (port.isBlank() || port == "21") port = "445"
+                            clearStalePassword()
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -1842,6 +1856,7 @@ private fun AccountEditorDialog(
                         onClick = {
                             protocol = SyncProtocol.FTP
                             if (port.isBlank() || port == "445") port = "21"
+                            clearStalePassword()
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -1878,7 +1893,7 @@ private fun AccountEditorDialog(
                     LinearFormField(
                         label = "服务器地址",
                         value = host,
-                        onValueChange = { host = it },
+                        onValueChange = { host = it; clearStalePassword() },
                         placeholder = "IP 或主机名",
                         monospace = true,
                         modifier = Modifier.weight(1f)
@@ -1886,7 +1901,7 @@ private fun AccountEditorDialog(
                     LinearFormField(
                         label = "端口",
                         value = port,
-                        onValueChange = { port = it },
+                        onValueChange = { port = it; clearStalePassword() },
                         placeholder = if (protocol == SyncProtocol.SMB) "445" else "21",
                         monospace = true,
                         keyboardType = KeyboardType.Number,
@@ -1904,7 +1919,7 @@ private fun AccountEditorDialog(
                         LinearFormField(
                             label = "共享名",
                             value = share,
-                            onValueChange = { share = it },
+                            onValueChange = { share = it; clearStalePassword() },
                             placeholder = "Photos",
                             monospace = true,
                             modifier = Modifier.weight(1f)
@@ -1913,7 +1928,7 @@ private fun AccountEditorDialog(
                             label = "域名",
                             optionalTag = "可选",
                             value = domain,
-                            onValueChange = { domain = it },
+                            onValueChange = { domain = it; clearStalePassword() },
                             placeholder = "WORKGROUP",
                             monospace = true,
                             modifier = Modifier.weight(1f)
@@ -1938,7 +1953,7 @@ private fun AccountEditorDialog(
                     LinearFormField(
                         label = "用户名",
                         value = username,
-                        onValueChange = { username = it },
+                        onValueChange = { username = it; clearStalePassword() },
                         placeholder = "admin",
                         monospace = true,
                         modifier = Modifier.weight(1f)
@@ -1946,8 +1961,11 @@ private fun AccountEditorDialog(
                     LinearFormField(
                         label = "密码",
                         value = password,
-                        onValueChange = { password = it },
-                        placeholder = "••••••••",
+                        onValueChange = {
+                            password = it
+                            passwordEndpoint = if (it.isEmpty()) null else SyncRemoteEndpointIdentity.from(draft())
+                        },
+                        placeholder = if (account != null && passwordEndpoint == null) "请重新输入" else "••••••••",
                         monospace = true,
                         isPassword = true,
                         passwordVisible = showPassword,
