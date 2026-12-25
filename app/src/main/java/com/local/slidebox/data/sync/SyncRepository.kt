@@ -4943,14 +4943,10 @@ private fun InputStream.completeHash(size: Long): String? {
 
 internal class MoveRemoteFile(private val client: RemoteFileClient, private val path: String) {
     suspend fun hash(size: Long): String? {
-        if (size <= 0 || remoteSyncFilePathSafetyError(path) != null) return null
-        val normalized = normalizeRemotePath(path)
-        val parent = normalized.substringBeforeLast('/').ifBlank { "/" }
-        val file = client.listFiles(parent).getOrThrow().singleOrNull {
-            normalizeRemotePath(it.path) == normalized
-        } ?: return null
-        if (file.isDirectory || file.size != size) return null
-        return client.download(normalized).getOrThrow().use { it.completeHash(size) }
+        if (size <= 0) return null
+        // A move may allow an exact read without permission to enumerate the parent.
+        SyncTransferVerifier.checkedFile(client, path, size).getOrThrow() ?: return null
+        return client.download(normalizeRemotePath(path)).getOrThrow().use { it.completeHash(size) }
     }
 }
 

@@ -18,6 +18,36 @@ import org.junit.Test
 
 class SyncTransferVerifierTest {
     @Test
+    fun moveUsesExactLookupAndChecksTheReturnedPathBeforeReading() = runTest {
+        val original = byteArrayOf(1, 2, 3)
+        val target = "/Album/a.jpg"
+        val backing = FakeRemoteFileClient().apply { put(target, original) }
+        val lookups = mutableListOf<String>()
+        val downloads = mutableListOf<String>()
+        var returnedPath = target
+        val client = object : RemoteFileClient by backing {
+            override suspend fun listFiles(path: String): Result<List<RemoteFileEntry>> =
+                error("An exact lookup must not require directory enumeration")
+
+            override suspend fun fileEntry(path: String): Result<RemoteFileEntry?> {
+                lookups += path
+                return Result.success(RemoteFileEntry(returnedPath, "a.jpg", false, 3L, 1L))
+            }
+
+            override suspend fun download(path: String): Result<InputStream> {
+                downloads += path
+                return backing.download(path)
+            }
+        }
+        val check = MoveContentCheck(listOf(MoveRemoteFile(client, target)), 3L) { original.inputStream() }
+        assertTrue(check.verifiedHash() != null)
+        returnedPath = "/Other/a.jpg"
+        assertTrue(check.verifiedHash() == null)
+        assertEquals(listOf(target, target), lookups)
+        assertEquals(listOf(target), downloads)
+    }
+
+    @Test
     fun equalSizeReplacementAfterUploadDoesNotRequestOriginalTrash() = runTest {
         val client = FakeRemoteFileClient()
         val original = byteArrayOf(1, 2, 3)
