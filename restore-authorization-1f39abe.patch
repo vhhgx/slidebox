@@ -1,0 +1,335 @@
+diff --git a/app/src/main/java/com/local/slidebox/data/sync/SyncRepository.kt b/app/src/main/java/com/local/slidebox/data/sync/SyncRepository.kt
+--- a/app/src/main/java/com/local/slidebox/data/sync/SyncRepository.kt
++++ b/app/src/main/java/com/local/slidebox/data/sync/SyncRepository.kt
+@@ -41,6 +41,8 @@
+ import kotlinx.coroutines.flow.combine
+ import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+ import java.time.LocalDate
+ import java.util.UUID
+@@ -60,6 +62,11 @@
+ ) {
+     private val cancelRequested = AtomicBoolean(false)
+     private val syncInProgress = AtomicBoolean(false)
++    private val mediaRestores = MediaRestoreRecovery(
++        getById = trashDao::getById,
++        save = trashDao::upsert,
++        query = { path -> mediaRepository.queryTrashState(Uri.parse(path)) }
++    )
+     private val _syncProgress = MutableStateFlow<SyncProgress?>(null)
+     private val accountNamesById = mutableMapOf<String, String>()
+     private val remoteFileCache = SyncRemoteFileCache()
+@@ -2226,7 +2233,7 @@
+             val record = trashDao.getById(recordId)
+                 ?: return@withContext SyncTrashActionResult(false, "回收记录不存在")
+             if (record.statusValue() == SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION) {
+-                return@withContext resolvePendingMediaRestore(setOf(record.id), granted = true)
++                return@withContext mediaRestores.resolve(setOf(record.id))
+             }
+             pendingInProgressTrashRecord()?.let { pending ->
+                 return@withContext SyncTrashActionResult(
+@@ -2264,20 +2271,51 @@
+         granted: Boolean
+     ): SyncTrashActionResult =
+         withContext(Dispatchers.IO) {
+-            if (recordIds.isEmpty()) {
+-                return@withContext SyncTrashActionResult(false, "没有等待核验的系统恢复操作")
+-            }
+-            val now = System.currentTimeMillis()
++            mediaRestores.resolve(recordIds, granted)
++        }
++
++    internal class MediaRestoreRecovery(
++        private val getById: suspend (String) -> SyncTrashRecordEntity?,
++        private val save: suspend (SyncTrashRecordEntity) -> Unit,
++        private val query: suspend (String) -> Result<MediaTrashState>
++    ) {
++        private val mutex = Mutex()
++
++        // Only the current process can still have a live system dialog.
++        @Volatile private var activeRequestId: String? = null
++
++        fun requested(id: String) {
++            activeRequestId = id
++        }
++
++        suspend fun recover(records: List<SyncTrashRecordEntity>, now: Long, staleAfterMillis: Long) {
++            val pending = records.filter {
++                it.statusValue() == SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION &&
++                    (it.id != activeRequestId || it.updatedAt <= now - staleAfterMillis)
++            }
++            if (pending.isNotEmpty()) resolve(pending.map { it.id }.toSet(), now = now)
++        }
++
++        suspend fun resolve(
++            recordIds: Set<String>,
++            granted: Boolean? = null,
++            now: Long = System.currentTimeMillis()
++        ): SyncTrashActionResult = mutex.withLock {
++            if (recordIds.isEmpty()) {
++                return@withLock SyncTrashActionResult(false, "没有等待核验的系统恢复操作")
++            }
++            val retryIds = mutableSetOf<String>()
+             var restoredCount = 0
+             val errors = mutableListOf<String>()
+             recordIds.forEach { id ->
+-                val record = trashDao.getById(id) ?: return@forEach
++                if (activeRequestId == id) activeRequestId = null
++                val record = getById(id) ?: return@forEach
+                 if (record.statusValue() != SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION) return@forEach
+-                val uri = record.trashPath?.takeIf { it.isNotBlank() }?.let(Uri::parse)
++                val uri = record.trashPath?.takeIf { it.isNotBlank() }
+                 if (uri == null) {
+                     val message = "系统回收站 URI 不存在：${record.displayName}"
+                     errors += message
+-                    trashDao.upsert(
++                    save(
+                         record.copy(
+                             status = SyncTrashStatus.FAILED.name,
+                             updatedAt = now,
+@@ -2286,12 +2324,12 @@
+                     )
+                     return@forEach
+                 }
+-                mediaRepository.queryTrashState(uri).fold(
++                query(uri).fold(
+                     onSuccess = { state ->
+                         when (state) {
+                             MediaTrashState.VISIBLE -> {
+                                 restoredCount++
+-                                trashDao.upsert(
++                                save(
+                                     record.copy(
+                                         status = SyncTrashStatus.RESTORED.name,
+                                         restoredPath = record.originalPath,
+@@ -2302,13 +2340,13 @@
+                                 )
+                             }
+                             MediaTrashState.TRASHED -> {
+-                                val message = if (granted) {
+-                                    "系统返回确认，但照片仍在回收站：${record.displayName}"
+-                                } else {
+-                                    "用户取消了系统回收站恢复：${record.displayName}"
++                                val message = when (granted) {
++                                    true -> "系统返回确认，但照片仍在回收站：${record.displayName}"
++                                    false -> "用户取消了系统回收站恢复：${record.displayName}"
++                                    null -> "照片仍在回收站，可重新申请恢复：${record.displayName}"
+                                 }
+                                 errors += message
+-                                trashDao.upsert(
++                                save(
+                                     record.copy(
+                                         status = SyncTrashStatus.AVAILABLE.name,
+                                         updatedAt = now,
+@@ -2319,7 +2357,7 @@
+                             MediaTrashState.MISSING -> {
+                                 val message = "系统回收项目已不存在：${record.displayName}"
+                                 errors += message
+-                                trashDao.upsert(
++                                save(
+                                     record.copy(
+                                         status = SyncTrashStatus.MISSING.name,
+                                         updatedAt = now,
+@@ -2330,9 +2368,11 @@
+                         }
+                     },
+                     onFailure = { error ->
+-                        val message = "无法核验系统恢复状态：${error.message ?: record.displayName}"
+-                        errors += message
+-                        trashDao.upsert(record.copy(updatedAt = now, lastError = message))
++                        if (error is CancellationException) throw error
++                        val message = "无法核验系统恢复状态，请重新核验：${error.message ?: record.displayName}"
++                        errors += message
++                        retryIds += id
++                        save(record.copy(updatedAt = now, lastError = message))
+                     }
+                 )
+             }
+@@ -2343,9 +2383,10 @@
+                     restoredCount > 0 -> "已核验恢复 $restoredCount 个文件"
+                     else -> "系统恢复状态没有变化"
+                 },
+-                pendingRecordIds = if (errors.any { it.startsWith("无法核验") }) recordIds else emptySet()
++                pendingRecordIds = retryIds
+             )
+         }
++    }
+ 
+     suspend fun purgeTrashRecord(recordId: String): SyncTrashActionResult = withContext(Dispatchers.IO) {
+         if (!syncInProgress.compareAndSet(false, true)) {
+@@ -2435,7 +2476,9 @@
+         now: Long = System.currentTimeMillis(),
+         staleAfterMillis: Long = 10L * 60L * 1_000L
+     ) {
+-        activeTrashRecords.first()
++        val records = activeTrashRecords.first()
++        mediaRestores.recover(records, now, staleAfterMillis)
++        records
+             .filter { record ->
+                 record.updatedAt <= now - staleAfterMillis &&
+                     record.statusValue() in setOf(
+@@ -2468,15 +2511,7 @@
+     }
+ 
+     private suspend fun pendingInProgressTrashRecord(): SyncTrashRecordEntity? =
+-        activeTrashRecords.first().firstOrNull { record ->
+-            record.statusValue() in setOf(
+-                SyncTrashStatus.MOVING,
+-                SyncTrashStatus.PENDING_AUTHORIZATION,
+-                SyncTrashStatus.RESTORING,
+-                SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION,
+-                SyncTrashStatus.PURGING
+-            )
+-        }
++        activeTrashRecords.first().firstOrNull { it.blocksSyncForTrash() }
+ 
+     private suspend fun restoreRemoteTrashRecord(
+         record: SyncTrashRecordEntity,
+@@ -2556,7 +2591,7 @@
+                 message = "请在系统回收站中确认恢复",
+                 pendingIntent = request.pendingIntent,
+                 pendingRecordIds = setOf(record.id)
+-            ).takeIf { it.success }
++            ).takeIf { it.success }?.also { mediaRestores.requested(record.id) }
+                 ?: resetTrashRecordAvailable(record, "恢复授权状态已变化，请刷新后重试")
+             is MediaOperationResult.Failed -> resetTrashRecordAvailable(record, request.message)
+         }
+@@ -4562,6 +4597,16 @@
+     )
+ }
+ 
++internal fun SyncTrashRecordEntity.blocksSyncForTrash(): Boolean = when (statusValue()) {
++    SyncTrashStatus.MOVING,
++    SyncTrashStatus.PENDING_AUTHORIZATION,
++    SyncTrashStatus.RESTORING,
++    SyncTrashStatus.PURGING -> true
++    // A failed check is retryable from the trash screen, with no dialog outstanding.
++    SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION -> lastError.isNullOrBlank()
++    else -> false
++}
++
+ private data class LocalPreviewEntry(
+     val key: String,
+     val displayName: String,
+diff --git a/app/src/test/java/com/local/slidebox/SyncMediaRestoreRecoveryTest.kt b/app/src/test/java/com/local/slidebox/SyncMediaRestoreRecoveryTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/local/slidebox/SyncMediaRestoreRecoveryTest.kt
+@@ -0,0 +1,114 @@
++package com.local.slidebox
++
++import com.local.slidebox.data.MediaTrashState
++import com.local.slidebox.data.db.SyncTrashRecordEntity
++import com.local.slidebox.data.sync.SyncRepository.MediaRestoreRecovery
++import com.local.slidebox.data.sync.SyncTrashSide
++import com.local.slidebox.data.sync.SyncTrashStatus
++import com.local.slidebox.data.sync.blocksSyncForTrash
++import kotlinx.coroutines.runBlocking
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class SyncMediaRestoreRecoveryTest {
++    private val records = mutableMapOf<String, SyncTrashRecordEntity>()
++    private val states = mutableMapOf<String, Result<MediaTrashState>>()
++
++    private fun recovery() = MediaRestoreRecovery(
++        getById = { records[it] },
++        save = { records[it.id] = it },
++        query = { states.getValue(it) }
++    )
++
++    private fun pending(id: String, state: MediaTrashState) {
++        val path = "content://media/external/images/media/$id"
++        states[path] = Result.success(state)
++        records[id] = SyncTrashRecordEntity(
++            id = id, operationId = id, authorizationBatchId = null, logId = null,
++            side = SyncTrashSide.LOCAL_MEDIA.name, accountId = "account", accountName = null,
++            ruleId = "rule", ruleName = null, targetId = "target", targetName = "Pictures",
++            treeUri = null, originalPath = "Pictures/$id.jpg", trashPath = path,
++            restoredPath = null, displayName = "$id.jpg", size = 100L, contentHash = null,
++            status = SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION.name,
++            createdAt = 1L, trashedAt = 2L, expiresAt = null, restoredAt = null,
++            purgedAt = null, updatedAt = 100L, lastError = null
++        )
++    }
++
++    @Test
++    fun restartChecksFreshPendingRecordsWithoutInterruptingALiveDialog() = runBlocking {
++        pending("1", MediaTrashState.VISIBLE)
++        val original = recovery()
++        original.requested("1")
++        original.recover(records.values.toList(), now = 101L, staleAfterMillis = 600_000L)
++        assertTrue(records.getValue("1").blocksSyncForTrash())
++
++        pending("2", MediaTrashState.TRASHED)
++        pending("3", MediaTrashState.MISSING)
++        recovery().recover(records.values.toList(), now = 102L, staleAfterMillis = 600_000L)
++
++        val restored = records.getValue("1")
++        assertEquals(SyncTrashStatus.RESTORED.name, restored.status)
++        assertEquals(restored.originalPath, restored.restoredPath)
++        assertEquals(102L, restored.restoredAt)
++        assertNull(restored.lastError)
++        assertEquals(SyncTrashStatus.AVAILABLE.name, records.getValue("2").status)
++        assertEquals(SyncTrashStatus.MISSING.name, records.getValue("3").status)
++        assertFalse(records.values.any { it.blocksSyncForTrash() })
++    }
++
++    @Test
++    fun lostCallbackExpiresWithoutReleasingUnrelatedTrashOperations() = runBlocking {
++        pending("1", MediaTrashState.TRASHED)
++        val current = recovery()
++        current.requested("1")
++        current.recover(records.values.toList(), now = 600_100L, staleAfterMillis = 600_000L)
++        val record = records.getValue("1")
++        assertEquals(SyncTrashStatus.AVAILABLE.name, record.status)
++        assertFalse(record.blocksSyncForTrash())
++        assertTrue(record.copy(status = SyncTrashStatus.PENDING_AUTHORIZATION.name).blocksSyncForTrash())
++    }
++
++    @Test
++    fun cancelledAuthorizationAllowsAnotherRequestAndRespectsVisibleMedia() = runBlocking {
++        pending("1", MediaTrashState.TRASHED)
++        val current = recovery()
++        current.requested("1")
++        val result = current.resolve(setOf("1"), granted = false)
++        assertFalse(result.success)
++        assertEquals(SyncTrashStatus.AVAILABLE.name, records.getValue("1").status)
++        assertFalse(records.getValue("1").blocksSyncForTrash())
++
++        pending("1", MediaTrashState.VISIBLE)
++        current.requested("1")
++        assertTrue(current.resolve(setOf("1"), granted = false).success)
++        assertEquals(SyncTrashStatus.RESTORED.name, records.getValue("1").status)
++        assertFalse(records.getValue("1").blocksSyncForTrash())
++    }
++
++    @Test
++    fun failedQueryKeepsOnlyUnverifiedIdsRetryableAndDoesNotBlockSync() = runBlocking {
++        pending("1", MediaTrashState.VISIBLE)
++        pending("2", MediaTrashState.TRASHED)
++        val path = requireNotNull(records.getValue("2").trashPath)
++        states[path] = Result.failure(IllegalStateException("query failed"))
++        val current = recovery()
++        val result = current.resolve(setOf("1", "2"), granted = true, now = 150L)
++        assertEquals(setOf("2"), result.pendingRecordIds)
++        val restarted = recovery()
++        restarted.recover(records.values.toList(), now = 200L, staleAfterMillis = 600_000L)
++        val failed = records.getValue("2")
++        assertEquals(SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION.name, failed.status)
++        assertTrue(failed.lastError.orEmpty().contains("query failed"))
++        assertFalse(records.values.any { it.blocksSyncForTrash() })
++
++        states[path] = Result.success(MediaTrashState.VISIBLE)
++        assertTrue(restarted.resolve(result.pendingRecordIds).success)
++        assertEquals(SyncTrashStatus.RESTORED.name, records.getValue("2").status)
++        assertNull(records.getValue("2").lastError)
++        assertFalse(records.values.any { it.blocksSyncForTrash() })
++    }
++}
