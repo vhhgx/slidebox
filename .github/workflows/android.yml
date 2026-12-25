@@ -36,3 +36,101 @@ jobs:
 
       - name: Build release APK
         run: ./gradlew :app:assembleRelease --no-daemon
+
+  device-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      # Only offline tests belong here. Run the server suite separately on a QA
+      # emulator with loopback SMB (18710), FTP (18720) and WebDAV (18694):
+      # adb shell am instrument -w -e slideboxLocalFixtures true \
+      #   -e class com.local.slidebox.RemoteFixtureTest,com.local.slidebox.SyncMoveUiTest \
+      #   com.local.slidebox.foldersync.qa.test/androidx.test.runner.AndroidJUnitRunner
+      REQUIRED_TESTS: |-
+        com.local.slidebox.AppDatabaseMigrationTest#migratesFromVersion1ToVersion10
+        com.local.slidebox.AppDatabaseMigrationTest#migratesFromVersion2ToVersion10
+        com.local.slidebox.AppDatabaseMigrationTest#migratesFromVersion7ToVersion10
+        com.local.slidebox.AppDatabaseMigrationTest#migratesFromVersion8ToVersion10
+        com.local.slidebox.AppDatabaseMigrationTest#upgradesNineWithoutChangingRuleIdentity
+        com.local.slidebox.BackupFlowTest#inboundReplacementKeepsBothPhotosUntilAndroidApprovesTheExactDestination
+        com.local.slidebox.BackupFlowTest#onlyVerifiedTrashedPhotosAreCountedOnceAndUnverifiedOnesStayResumable
+        com.local.slidebox.BackupFlowTest#rejectedBatchTrashKeepsBothPhotosAndHistoryChangesOnlyAfterApproval
+        com.local.slidebox.AlbumTrashUiTest#onlyOneConfirmationForSinglePhoto
+        com.local.slidebox.TabNavigationTest#switchingAcrossAllTabsKeepsAlbumModeAndOnlyOneVisibleNavigationBar
+        com.local.slidebox.SyncNavigationTest#sheetsStackAndHistoryHidesTheMainDock
+        com.local.slidebox.SyncNavigationTest#storageEditorPreservesProtocolSpecificConnectionFields
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build QA app and instrumentation APKs
+        run: ./gradlew -PslideboxQa=true :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run required tests on Android 14
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          # Leave MANAGE_MEDIA off to exercise Android's confirmation dialog.
+          script: |
+            adb install app/build/outputs/apk/debug/app-debug.apk
+            adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            adb shell pm grant com.local.slidebox.foldersync.qa android.permission.READ_MEDIA_IMAGES
+            adb shell pm grant com.local.slidebox.foldersync.qa android.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            adb shell pm grant com.local.slidebox.foldersync.qa android.permission.POST_NOTIFICATIONS
+            adb shell am instrument -w -r -e class "$(echo "$REQUIRED_TESTS" | paste -sd, -)" com.local.slidebox.foldersync.qa.test/androidx.test.runner.AndroidJUnitRunner > instrumentation.txt
+
+      - name: Report device results and require every test to pass
+        if: always()
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          log = Path("instrumentation.txt")
+          output = log.read_text() if log.exists() else ""
+          required = set(os.environ["REQUIRED_TESTS"].splitlines())
+          passed = set()
+          failed = skipped = 0
+          status = {}
+          for line in output.splitlines():
+              if line.startswith("INSTRUMENTATION_STATUS: "):
+                  key, _, value = line.removeprefix("INSTRUMENTATION_STATUS: ").partition("=")
+                  status[key] = value
+              elif line.startswith("INSTRUMENTATION_STATUS_CODE: "):
+                  code = int(line.split()[-1])
+                  test = f"{status.get('class')}#{status.get('test')}"
+                  status.clear()
+                  if code == 0:
+                      passed.add(test)
+                  elif code in (-3, -4):  # Ignored or failed assumption
+                      skipped += 1
+                  elif code < 0:  # Positive codes are start/progress events.
+                      failed += 1
+
+          summary = f"Device tests — executed {len(passed) + failed}, passed {len(passed)}, failed {failed}, skipped {skipped}"
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
+              print(summary, file=report)
+              for test in sorted(required - passed):
+                  print(f"- Did not pass: `{test}`", file=report)
+
+          # adb can exit successfully on assertion failures and runner crashes.
+          complete = output.rstrip().endswith("INSTRUMENTATION_CODE: -1")
+          if failed or skipped or passed != required or not complete:
+              print(output)
+              raise SystemExit("Required instrumentation run failed or was incomplete")
