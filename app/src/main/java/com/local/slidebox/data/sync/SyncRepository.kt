@@ -44,6 +44,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.util.UUID
@@ -72,6 +74,11 @@ class SyncRepository(
 
     private val cancelRequested = AtomicBoolean(false)
     private val syncInProgress = AtomicBoolean(false)
+    private val mediaRestores = MediaRestoreRecovery(
+        getById = trashDao::getById,
+        save = trashDao::upsert,
+        query = { path -> mediaRepository.queryTrashState(Uri.parse(path)) }
+    )
     private val _syncProgress = MutableStateFlow<SyncProgress?>(null)
     private val accountNamesById = mutableMapOf<String, String>()
     private val remoteFileCache = SyncRemoteFileCache()
@@ -2471,7 +2478,7 @@ class SyncRepository(
             val record = trashDao.getById(recordId)
                 ?: return@withContext SyncTrashActionResult(false, "回收记录不存在")
             if (record.statusValue() == SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION) {
-                return@withContext resolvePendingMediaRestore(setOf(record.id), granted = true)
+                return@withContext mediaRestores.resolve(setOf(record.id))
             }
             pendingInProgressTrashRecord()?.let { pending ->
                 return@withContext SyncTrashActionResult(
@@ -2509,20 +2516,51 @@ class SyncRepository(
         granted: Boolean
     ): SyncTrashActionResult =
         withContext(Dispatchers.IO) {
-            if (recordIds.isEmpty()) {
-                return@withContext SyncTrashActionResult(false, "没有等待核验的系统恢复操作")
+            mediaRestores.resolve(recordIds, granted)
+        }
+
+    internal class MediaRestoreRecovery(
+        private val getById: suspend (String) -> SyncTrashRecordEntity?,
+        private val save: suspend (SyncTrashRecordEntity) -> Unit,
+        private val query: suspend (String) -> Result<MediaTrashState>
+    ) {
+        private val mutex = Mutex()
+
+        // Only the current process can still have a live system dialog.
+        @Volatile private var activeRequestId: String? = null
+
+        fun requested(id: String) {
+            activeRequestId = id
+        }
+
+        suspend fun recover(records: List<SyncTrashRecordEntity>, now: Long, staleAfterMillis: Long) {
+            val pending = records.filter {
+                it.statusValue() == SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION &&
+                    (it.id != activeRequestId || it.updatedAt <= now - staleAfterMillis)
             }
-            val now = System.currentTimeMillis()
+            if (pending.isNotEmpty()) resolve(pending.map { it.id }.toSet(), now = now)
+        }
+
+        suspend fun resolve(
+            recordIds: Set<String>,
+            granted: Boolean? = null,
+            now: Long = System.currentTimeMillis()
+        ): SyncTrashActionResult = mutex.withLock {
+            if (recordIds.isEmpty()) {
+                return@withLock SyncTrashActionResult(false, "没有等待核验的系统恢复操作")
+            }
+            val retryIds = mutableSetOf<String>()
             var restoredCount = 0
             val errors = mutableListOf<String>()
             recordIds.forEach { id ->
-                val record = trashDao.getById(id) ?: return@forEach
+                if (activeRequestId == id) activeRequestId = null
+                val record = getById(id) ?: return@forEach
                 if (record.statusValue() != SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION) return@forEach
-                val uri = record.trashPath?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+                val uri = record.trashPath?.takeIf { it.isNotBlank() }
                 if (uri == null) {
                     val message = "系统回收站 URI 不存在：${record.displayName}"
                     errors += message
-                    trashDao.upsert(
+                    save(
                         record.copy(
                             status = SyncTrashStatus.FAILED.name,
                             updatedAt = now,
@@ -2531,12 +2569,12 @@ class SyncRepository(
                     )
                     return@forEach
                 }
-                mediaRepository.queryTrashState(uri).fold(
+                query(uri).fold(
                     onSuccess = { state ->
                         when (state) {
                             MediaTrashState.VISIBLE -> {
                                 restoredCount++
-                                trashDao.upsert(
+                                save(
                                     record.copy(
                                         status = SyncTrashStatus.RESTORED.name,
                                         restoredPath = record.originalPath,
@@ -2547,13 +2585,13 @@ class SyncRepository(
                                 )
                             }
                             MediaTrashState.TRASHED -> {
-                                val message = if (granted) {
-                                    "系统返回确认，但照片仍在回收站：${record.displayName}"
-                                } else {
-                                    "用户取消了系统回收站恢复：${record.displayName}"
+                                val message = when (granted) {
+                                    true -> "系统返回确认，但照片仍在回收站：${record.displayName}"
+                                    false -> "用户取消了系统回收站恢复：${record.displayName}"
+                                    null -> "照片仍在回收站，可重新申请恢复：${record.displayName}"
                                 }
                                 errors += message
-                                trashDao.upsert(
+                                save(
                                     record.copy(
                                         status = SyncTrashStatus.AVAILABLE.name,
                                         updatedAt = now,
@@ -2564,7 +2602,7 @@ class SyncRepository(
                             MediaTrashState.MISSING -> {
                                 val message = "系统回收项目已不存在：${record.displayName}"
                                 errors += message
-                                trashDao.upsert(
+                                save(
                                     record.copy(
                                         status = SyncTrashStatus.MISSING.name,
                                         updatedAt = now,
@@ -2575,9 +2613,11 @@ class SyncRepository(
                         }
                     },
                     onFailure = { error ->
-                        val message = "无法核验系统恢复状态：${error.message ?: record.displayName}"
+                        if (error is CancellationException) throw error
+                        val message = "无法核验系统恢复状态，请重新核验：${error.message ?: record.displayName}"
                         errors += message
-                        trashDao.upsert(record.copy(updatedAt = now, lastError = message))
+                        retryIds += id
+                        save(record.copy(updatedAt = now, lastError = message))
                     }
                 )
             }
@@ -2588,9 +2628,10 @@ class SyncRepository(
                     restoredCount > 0 -> "已核验恢复 $restoredCount 个文件"
                     else -> "系统恢复状态没有变化"
                 },
-                pendingRecordIds = if (errors.any { it.startsWith("无法核验") }) recordIds else emptySet()
+                pendingRecordIds = retryIds
             )
         }
+    }
 
     suspend fun purgeTrashRecord(recordId: String): SyncTrashActionResult = withContext(Dispatchers.IO) {
         if (!syncInProgress.compareAndSet(false, true)) {
@@ -2682,7 +2723,9 @@ class SyncRepository(
         now: Long = System.currentTimeMillis(),
         staleAfterMillis: Long = 10L * 60L * 1_000L
     ) {
-        activeTrashRecords.first()
+        val records = activeTrashRecords.first()
+        mediaRestores.recover(records, now, staleAfterMillis)
+        records
             .filter { record ->
                 record.updatedAt <= now - staleAfterMillis &&
                     record.statusValue() in setOf(
@@ -2715,15 +2758,7 @@ class SyncRepository(
     }
 
     private suspend fun pendingInProgressTrashRecord(): SyncTrashRecordEntity? =
-        activeTrashRecords.first().firstOrNull { record ->
-            record.statusValue() in setOf(
-                SyncTrashStatus.MOVING,
-                SyncTrashStatus.PENDING_AUTHORIZATION,
-                SyncTrashStatus.RESTORING,
-                SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION,
-                SyncTrashStatus.PURGING
-            )
-        }
+        activeTrashRecords.first().firstOrNull { it.blocksSyncForTrash() }
 
     private suspend fun restoreRemoteTrashRecord(
         record: SyncTrashRecordEntity,
@@ -2803,7 +2838,7 @@ class SyncRepository(
                 message = "请在系统回收站中确认恢复",
                 pendingIntent = request.pendingIntent,
                 pendingRecordIds = setOf(record.id)
-            ).takeIf { it.success }
+            ).takeIf { it.success }?.also { mediaRestores.requested(record.id) }
                 ?: resetTrashRecordAvailable(record, "恢复授权状态已变化，请刷新后重试")
             is MediaOperationResult.Failed -> resetTrashRecordAvailable(record, request.message)
         }
@@ -4587,6 +4622,16 @@ private fun SyncOperation.existingRemote(): RemoteFileEntry? {
     val path = destinationPath ?: return null
     return destinationSize?.let { RemoteFileEntry(path, path.substringAfterLast('/'), false, it,
         requireNotNull(destinationModifiedAt)) }
+}
+
+internal fun SyncTrashRecordEntity.blocksSyncForTrash(): Boolean = when (statusValue()) {
+    SyncTrashStatus.MOVING,
+    SyncTrashStatus.PENDING_AUTHORIZATION,
+    SyncTrashStatus.RESTORING,
+    SyncTrashStatus.PURGING -> true
+    // A failed check is retryable from the trash screen, with no dialog outstanding.
+    SyncTrashStatus.PENDING_RESTORE_AUTHORIZATION -> lastError.isNullOrBlank()
+    else -> false
 }
 
 private data class LocalPreviewEntry(
