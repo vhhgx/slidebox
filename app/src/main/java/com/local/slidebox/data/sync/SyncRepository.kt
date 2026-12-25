@@ -50,6 +50,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -837,11 +839,8 @@ class SyncRepository(
         if (remoteSyncFilePathSafetyError(remotePath) != null) return "传输路径无效"
         val account = accountDao.getAccount(transfer.accountId) ?: return "传输账号不存在"
         val client = remoteClientFactory.create(account.toModel(passwordCipher.decrypt(account.encryptedPassword)))
-        val files = client.listFiles(remotePath.substringBeforeLast('/').ifBlank { "/" }).getOrThrow()
-        val file = files.singleOrNull { !it.isDirectory && normalizeRemotePath(it.path) == remotePath }
-            ?: return "远端文件缺失或不唯一"
-        if (file.size != transfer.size || file.size <= 0) return "远端文件大小已变化"
-        val remoteHash = client.download(remotePath).getOrThrow().use { SyncContentHasher.sha256(it) }
+        val remoteHash = MoveRemoteFile(client, remotePath).hash(transfer.size)
+            ?: return "无法核验远端文件内容"
         if (transfer.type == SyncOperationType.UPLOAD_LOCAL_TO_REMOTE) {
             return if (remoteHash == originalHash) null else "远端备份内容已变化"
         }
@@ -1358,7 +1357,18 @@ class SyncRepository(
                     result.message?.let { errors += it }
                     appendOperationResult(plan, operationResults, result)
                 } else {
-                    val result = moveLocalTreeToTrash(operation, rule, localClient, entry)
+                    // Preflight may have removed already successful uploads from the retry plan.
+                    val copies = if (rule.mode == SyncMode.PHONE_TO_REMOTE_MOVE) {
+                        val targets = ruleDao.getEnabledRulesForTarget(rule.targetId)
+                            .map { it.toModel() }.filter { it.mode == SyncMode.PHONE_TO_REMOTE_MOVE }
+                        check(targets.any { it.id == rule.id }) { "移动规则已变化，已保留源文件" }
+                        resolveRulesForExecution(targets).map { target ->
+                            val remote = remoteClientForRetry(target.accountId, errors)
+                                ?: error("无法核验远端副本，已保留源文件")
+                            MoveRemoteFile(remote, childRemotePath(target.remotePath, entry.relativePath))
+                        }
+                    } else emptyList()
+                    val result = moveLocalTreeToTrash(operation, rule, localClient, entry, copies = copies)
                     result.message?.let { errors += it }
                     appendOperationResult(plan, operationResults, result)
                 }
@@ -1391,6 +1401,21 @@ class SyncRepository(
         val client = remoteClientForRetry(operation.accountId, errors) ?: run {
             recordRetryOperationResult(plan, operationResults, operation, SyncOperationStatus.FAILED, "账号不可用，无法重试远程回收")
             return
+        }
+        if (rule.mode == SyncMode.REMOTE_TO_PHONE_MOVE) {
+            val source = MoveRemoteFile(client, remotePath)
+            val path = relativeRemotePath(rule, remotePath).ifBlank { operation.displayName }
+            val matches = when (rule.targetType) {
+                SyncTargetType.ALBUM -> {
+                    val photo = mediaRepository.scanAlbumForSync(requireNotNull(rule.albumId)).getOrThrow()
+                        .singleOrNull { it.displayName == path.substringAfterLast('/') }
+                    photo != null && matchesMovedPhoto(source, operation.size, photo)
+                }
+                SyncTargetType.LOCAL_DIRECTORY -> matchesMovedTreeFile(
+                    source, operation.size, LocalTreeFileClient(context, requireNotNull(rule.localTreeUri)), path
+                )
+            }
+            check(matches && !cancelRequested.get()) { "无法确认本地副本内容一致，已保留远端源文件：$remotePath" }
         }
         appendRemoteTrashResult(plan, operationResults, operation, remotePath, client, errors)
     }
@@ -2322,8 +2347,16 @@ class SyncRepository(
         rule: SyncRule,
         client: LocalTreeFileClient,
         entry: LocalTreeFileEntry,
-        expectedHash: String? = null
+        expectedHash: String? = null,
+        copies: List<MoveRemoteFile> = emptyList()
     ): SyncOperationResult {
+        val verifiedHash = if (rule.mode == SyncMode.PHONE_TO_REMOTE_MOVE) {
+            val hash = MoveContentCheck(copies, operation.size) { client.openInput(entry) }.verifiedHash()
+            if (hash == null || (expectedHash != null && hash != expectedHash) || cancelRequested.get()) {
+                return SyncOperationResult(operation, SyncOperationStatus.FAILED, "无法核验远端副本内容，已保留原文件：${entry.relativePath}")
+            }
+            hash
+        } else expectedHash
         if (operation.size != entry.size || operation.sourceModifiedAt != entry.modifiedAt) {
             return SyncOperationResult(operation, SyncOperationStatus.FAILED, "源文件版本已变化或无法确认，请检查后重试：${entry.relativePath}")
         }
@@ -2342,7 +2375,7 @@ class SyncRepository(
         if (record.statusValue() == SyncTrashStatus.AVAILABLE && !record.trashPath.isNullOrBlank()) {
             return SyncOperationResult(operation, SyncOperationStatus.SUCCESS)
         }
-        val move = client.moveToTrashTracked(entry, expectedHash)
+        val move = client.moveToTrashTracked(entry, verifiedHash)
         val moved = move.getOrNull()
         if (moved == null) {
             markTrashRecordFailed(record, move.exceptionOrNull()?.message ?: "本地回收失败")
@@ -2479,7 +2512,8 @@ class SyncRepository(
     private suspend fun prepareMediaTrashBatch(
         rule: SyncRule,
         photos: List<PhotoItem>,
-        operationsByPhoto: Map<PhotoItem, SyncOperation>
+        operationsByPhoto: Map<PhotoItem, SyncOperation>,
+        verifiedHashes: Map<PhotoItem, String>? = null
     ): Result<MediaTrashBatchTracking> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return Result.failure(
@@ -2499,6 +2533,9 @@ class SyncRepository(
                 check(current[photo.id] == photo && operation.sourceModifiedAt == photo.dateModified &&
                     operation.size == photo.size) { "回收前照片已变化，请检查后重试" }
                 val hash = photoHash(photo) ?: error("无法读取原图：${photo.displayName}")
+                check(rule.mode != SyncMode.PHONE_TO_REMOTE_MOVE || verifiedHashes?.get(photo) == hash) {
+                    "远端未核验或原图已变化：${photo.displayName}"
+                }
                 trashRecord(
                     existing = existing[operation.id],
                     operation = operation,
@@ -2512,6 +2549,7 @@ class SyncRepository(
             }
             // Validate every item before a single Room transaction. A rejected batch leaves no
             // partial pending records, and observers won't redraw the entire log for each photo.
+            check(!cancelRequested.get()) { "已取消回收" }
             trashDao.upsertAll(records)
             Result.success(MediaTrashBatchTracking(authorizationBatchId, records))
         } catch (cancel: CancellationException) {
@@ -3822,7 +3860,7 @@ class SyncRepository(
         if (rule.targetType == SyncTargetType.ALBUM) {
             val photos = mutableListOf<PhotoItem>()
             val summary = syncOneWayCopies(rule, client, errors, plan, operationResults) { photos += it }
-            return PhoneMoveUploadResult(rule, summary, uploadedPhotos = photos)
+            return PhoneMoveUploadResult(rule, client, summary, uploadedPhotos = photos)
         }
         var uploads = 0
         val uploadedLocalPaths = mutableSetOf<String>()
@@ -3833,12 +3871,12 @@ class SyncRepository(
         val treeUri = rule.localTreeUri
         if (treeUri.isNullOrBlank()) {
             errors += formatRuleError(rule, "本地目录授权不存在")
-            return PhoneMoveUploadResult(rule, SyncPlanSummary())
+            return PhoneMoveUploadResult(rule, client, SyncPlanSummary())
         }
         val localClient = LocalTreeFileClient(context, treeUri)
         val localFiles = localClient.scanFiles().getOrElse { error ->
             errors += formatRuleError(rule, error.message ?: "本地目录扫描失败")
-            return PhoneMoveUploadResult(rule, SyncPlanSummary())
+            return PhoneMoveUploadResult(rule, client, SyncPlanSummary())
         }
         localFiles.forEach { entry ->
             if (isCancellationRequested(errors)) return@forEach
@@ -3873,6 +3911,7 @@ class SyncRepository(
         }
         return PhoneMoveUploadResult(
             rule = rule,
+            client = client,
             summary = SyncPlanSummary(uploads = uploads),
             uploadedLocalPaths = uploadedLocalPaths,
             uploadedHashes = uploadedHashes
@@ -3891,6 +3930,13 @@ class SyncRepository(
         results.groupBy { it.rule.targetId }.forEach { (targetId, targetResults) ->
             val expected = expectedByTarget[targetId] ?: targetResults.size
             if (targetResults.size < expected) return@forEach
+            // Resolve each actual destination from the plan, including renamed files.
+            fun copies(path: String) = targetResults.map { target ->
+                val destination = plan.operations.singleOrNull {
+                    it.ruleId == target.rule.id && it.type == SyncOperationType.UPLOAD_LOCAL_TO_REMOTE && it.sourcePath == path
+                }?.destinationPath ?: return@map MoveRemoteFile(target.client, "")
+                MoveRemoteFile(target.client, destination)
+            }
             when (targetResults.first().rule.targetType) {
                 SyncTargetType.ALBUM -> {
                     val idsToTrash = SyncMoveTrashPlanner.commonPhotoIds(
@@ -3919,11 +3965,30 @@ class SyncRepository(
                     }
                     if (!batchDecision.hasRunnableItems) return@forEach
                     if (isCancellationRequested(errors)) return@forEach
-                    val runnablePhotos = batchDecision.runnableItems
+                    var verified = emptyMap<PhotoItem, String>()
+                    requestVerifiedMoveTrash(
+                        candidates = batchDecision.runnableItems,
+                        cancelled = { cancelRequested.get() },
+                        checkFor = { photo ->
+                            MoveContentCheck(copies(photo.displayName), photo.size) {
+                                context.contentResolver.openInputStream(photo.uri)
+                            }
+                        },
+                        onRejected = { photo ->
+                            val message = "无法核验全部远端副本内容，已保留原图：${photo.displayName}"
+                            errors += message
+                            appendOperationResult(plan, operationResults, SyncOperationResult(
+                                trashOperationsByPhoto.getValue(photo), SyncOperationStatus.FAILED, message))
+                        },
+                        request = { verified = it }
+                    )
+                    if (verified.isEmpty() || isCancellationRequested(errors)) return@forEach
+                    val runnablePhotos = verified.keys.toList()
                     val tracked = prepareMediaTrashBatch(
                         rule = targetResults.first().rule,
                         photos = runnablePhotos,
-                        operationsByPhoto = trashOperationsByPhoto
+                        operationsByPhoto = trashOperationsByPhoto,
+                        verifiedHashes = verified
                     ).getOrElse { error ->
                         val message = "无法登记系统回收操作：${error.message ?: targetResults.first().rule.targetName}"
                         errors += message
@@ -4017,7 +4082,7 @@ class SyncRepository(
                             val uploaded = targetResults.map { it.uploadedHashes[path] }.distinct().singleOrNull()
                             val result = if (uploaded == null) {
                                 SyncOperationResult(trashOperation, SyncOperationStatus.FAILED, "各目标上传内容不一致，保留原文件：$path")
-                            } else moveLocalTreeToTrash(trashOperation, targetResults.first().rule, localClient, entry, uploaded)
+                            } else moveLocalTreeToTrash(trashOperation, targetResults.first().rule, localClient, entry, uploaded, copies(path))
                             if (result.status == SyncOperationStatus.SUCCESS) localTrash++
                             result.message?.let { errors += it }
                             appendOperationResult(plan, operationResults, result)
@@ -4065,12 +4130,22 @@ class SyncRepository(
                 appendOperationResult(plan, operationResults, SyncOperationResult(operation, SyncOperationStatus.FAILED, message))
                 continue
             }
+            val source = MoveRemoteFile(client, remote.path)
             val verified = if (tree == null) {
-                downloadRemoteToAlbum(rule, client, remote, destination, errors, plan, operationResults) != null
+                val photo = downloadRemoteToAlbum(rule, client, remote, destination, errors, plan, operationResults) ?: continue
+                matchesMovedPhoto(source, remote.size, photo)
             } else {
-                downloadRemoteToLocalDirectory(rule, client, tree, remote, destination, false, errors, plan, operationResults) != null
+                val path = downloadRemoteToLocalDirectory(rule, client, tree, remote, destination, false, errors, plan, operationResults) ?: continue
+                matchesMovedTreeFile(source, remote.size, tree, path)
             }
-            if (!verified) continue
+            if (!verified) {
+                val message = "无法确认下载副本内容，已保留远端源文件：${remote.path}"
+                errors += message
+                findPlanOperation(plan, rule, SyncOperationType.TRASH_REMOTE, remote.path, null)?.let {
+                    appendOperationResult(plan, operationResults, SyncOperationResult(it, SyncOperationStatus.FAILED, message))
+                }
+                continue
+            }
             downloads++
             val trash = findPlanOperation(plan, rule, SyncOperationType.TRASH_REMOTE, remote.path, null)
             val gate = SyncSourceTrashGate.evaluate(
@@ -4089,6 +4164,23 @@ class SyncRepository(
         return SyncPlanSummary(downloads = downloads, remoteTrash = remoteTrash)
     }
 
+
+    private suspend fun matchesMovedPhoto(source: MoveRemoteFile, size: Long, photo: PhotoItem): Boolean =
+        photo.size == size && MoveContentCheck(listOf(source), size) {
+            context.contentResolver.openInputStream(photo.uri)
+        }.verifiedHash() != null
+
+    private suspend fun matchesMovedTreeFile(
+        source: MoveRemoteFile,
+        size: Long,
+        client: LocalTreeFileClient,
+        path: String
+    ): Boolean {
+        val entry = client.scanFiles().getOrNull()?.singleOrNull {
+            SyncLocalTransferVerifier.localTreeEntryMatches(it.relativePath, it.size, path, size)
+        } ?: return false
+        return MoveContentCheck(listOf(source), size) { client.openInput(entry) }.verifiedHash() != null
+    }
 
     private suspend fun syncTwoWay(
         rule: SyncRule,
@@ -4820,8 +4912,75 @@ private data class SyncStepResult(
     val pendingTrashRequests: List<SyncPendingTrashRequest> = emptyList()
 )
 
+// A matching listing alone cannot prove that the server returned all the bytes.
+private fun InputStream.completeHash(size: Long): String? {
+    var count = 0L
+    val counted = object : FilterInputStream(this) {
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val read = super.read(buffer, offset, length)
+            if (read > 0) count += read
+            check(count <= size && read != 0) { "文件长度或读取结果异常" }
+            return read
+        }
+    }
+    return SyncContentHasher.sha256(counted).takeIf { count == size }
+}
+
+internal class MoveRemoteFile(private val client: RemoteFileClient, private val path: String) {
+    suspend fun hash(size: Long): String? {
+        if (size <= 0 || remoteSyncFilePathSafetyError(path) != null) return null
+        val normalized = normalizeRemotePath(path)
+        val parent = normalized.substringBeforeLast('/').ifBlank { "/" }
+        val file = client.listFiles(parent).getOrThrow().singleOrNull {
+            normalizeRemotePath(it.path) == normalized
+        } ?: return null
+        if (file.isDirectory || file.size != size) return null
+        return client.download(normalized).getOrThrow().use { it.completeHash(size) }
+    }
+}
+
+internal class MoveContentCheck(
+    private val copies: List<MoveRemoteFile>,
+    private val size: Long,
+    private val openLocal: () -> InputStream?
+) {
+    suspend fun verifiedHash(): String? {
+        try {
+            var expected: String? = null
+            for (copy in copies) {
+                val hash = copy.hash(size) ?: return null
+                if (expected != null && hash != expected) return null
+                expected = hash
+            }
+            if (expected == null) return null
+            return openLocal()?.use { it.completeHash(size) }?.takeIf { it == expected }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            return null
+        }
+    }
+}
+
+internal suspend fun <T> requestVerifiedMoveTrash(
+    candidates: List<T>,
+    cancelled: () -> Boolean = { false },
+    checkFor: (T) -> MoveContentCheck,
+    onRejected: (T) -> Unit,
+    request: suspend (Map<T, String>) -> Unit
+) {
+    val verified = linkedMapOf<T, String>()
+    for (item in candidates) {
+        if (cancelled()) return
+        val hash = checkFor(item).verifiedHash()
+        if (hash == null) onRejected(item) else verified[item] = hash
+    }
+    if (verified.isNotEmpty() && !cancelled()) request(verified)
+}
+
 private data class PhoneMoveUploadResult(
     val rule: SyncRule,
+    val client: RemoteFileClient,
     val summary: SyncPlanSummary,
     val uploadedPhotos: List<PhotoItem> = emptyList(),
     val uploadedLocalPaths: Set<String> = emptySet(),

@@ -1,6 +1,9 @@
 package com.local.slidebox
 
+import com.local.slidebox.data.sync.MoveContentCheck
+import com.local.slidebox.data.sync.MoveRemoteFile
 import com.local.slidebox.data.sync.SyncTransferVerifier
+import com.local.slidebox.data.sync.requestVerifiedMoveTrash
 import com.local.slidebox.data.sync.remote.RemoteFileClient
 import com.local.slidebox.data.sync.remote.RemoteFileEntry
 import com.local.slidebox.data.sync.remote.childRemotePath
@@ -8,11 +11,101 @@ import com.local.slidebox.data.sync.remote.normalizeRemotePath
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SyncTransferVerifierTest {
+    @Test
+    fun equalSizeReplacementAfterUploadDoesNotRequestOriginalTrash() = runTest {
+        val client = FakeRemoteFileClient()
+        val original = byteArrayOf(1, 2, 3)
+        val path = "/Album/a.jpg"
+        client.upload(path, original.inputStream(), 3L).getOrThrow()
+        client.put(path, byteArrayOf(1, 2, 4))
+        assertTrue(SyncTransferVerifier.remoteFileMatches(client, path, 3L))
+
+        val rejected = mutableListOf<String>()
+        requestVerifiedMoveTrash(
+            candidates = listOf(path),
+            checkFor = { MoveContentCheck(listOf(MoveRemoteFile(client, it)), 3L) { original.inputStream() } },
+            onRejected = { rejected += it }
+        ) { throw AssertionError("Corrupt copy must not trigger a trash request") }
+
+        assertEquals(listOf(path), rejected)
+    }
+
+    @Test
+    fun onlyOriginalsMatchingEveryDestinationReachTrashRequest() = runTest {
+        val first = FakeRemoteFileClient()
+        val second = FakeRemoteFileClient()
+        val original = byteArrayOf(1, 2, 3)
+        val paths = listOf("/Album/a.jpg", "/Album/b.jpg", "/Album/c.jpg")
+        paths.forEach { path ->
+            first.put(path, original)
+            second.put(path, original)
+        }
+        second.put(paths[1], byteArrayOf(3, 2, 1))
+        val requests = mutableListOf<Set<String>>()
+        val rejected = mutableListOf<String>()
+        requestVerifiedMoveTrash(
+            candidates = paths,
+            checkFor = { path ->
+                MoveContentCheck(listOf(MoveRemoteFile(first, path), MoveRemoteFile(second, path)), 3L) {
+                    if (path == paths[2]) null else original.inputStream()
+                }
+            },
+            onRejected = { rejected += it }
+        ) { requests += it.keys }
+
+        assertEquals(listOf(setOf(paths[0])), requests)
+        assertEquals(paths.drop(1), rejected)
+    }
+
+    @Test
+    fun unreadableOrTruncatedCopiesDoNotRequestOriginalTrash() = runTest {
+        val client = FakeRemoteFileClient()
+        val paths = listOf("/Album/unreadable.jpg", "/Album/short.jpg")
+        paths.forEach { client.put(it, ByteArray(3)) }
+        val broken = object : RemoteFileClient by client {
+            override suspend fun download(path: String): Result<InputStream> =
+                if (path == paths.first()) Result.failure(java.io.IOException("offline"))
+                else Result.success(ByteArray(2).inputStream())
+        }
+        val rejected = mutableListOf<String>()
+        requestVerifiedMoveTrash(
+            candidates = paths,
+            checkFor = { path ->
+                MoveContentCheck(listOf(MoveRemoteFile(broken, path)), 3L) { ByteArray(2).inputStream() }
+            },
+            onRejected = { rejected += it }
+        ) { throw AssertionError("Unverified data must not trigger a trash request") }
+
+        assertEquals(paths, rejected)
+    }
+
+    @Test
+    fun cancellationDuringVerificationDoesNotRequestTrashForVerifiedItems() = runTest {
+        val client = FakeRemoteFileClient()
+        val bytes = ByteArray(2 * DEFAULT_BUFFER_SIZE + 1) { it.toByte() }
+        val path = "/Album/a.jpg"
+        client.put(path, bytes)
+        var cancelled = false
+        requestVerifiedMoveTrash(
+            candidates = listOf(path),
+            cancelled = { cancelled },
+            checkFor = {
+                MoveContentCheck(listOf(MoveRemoteFile(client, it)), bytes.size.toLong()) {
+                    cancelled = true
+                    bytes.inputStream()
+                }
+            },
+            onRejected = { throw AssertionError("Identical content should match") }
+        ) { throw AssertionError("Cancelled move must not trigger a trash request") }
+        assertTrue(cancelled)
+    }
+
     @Test
     fun remoteFileMatchesRequiresExpectedSize() = runTest {
         val client = FakeRemoteFileClient()
