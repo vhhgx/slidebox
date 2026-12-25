@@ -31,7 +31,8 @@ enum class PendingOperationType { MOVE, LEGACY_DELETE, BATCH_MOVE, BATCH_TRASH }
 data class QueuedSortAction(
     val photo: PhotoItem,
     val actionType: SortActionType,
-    val targetAlbum: AlbumItem? = null
+    val targetAlbum: AlbumItem? = null,
+    val failureReason: String? = null
 )
 
 data class PendingMediaRequest(
@@ -53,7 +54,6 @@ data class SortUiState(
     val targetAlbums: List<AlbumItem> = emptyList(),
     val queuedActions: List<QueuedSortAction> = emptyList(),
     val appliedCount: Int = 0,
-    val failedCount: Int = 0,
     val totalCount: Int = 0,
     val message: String? = null,
     val error: String? = null,
@@ -68,11 +68,65 @@ data class SortUiState(
     val queuedDeleteCount: Int = queuedActions.count { it.actionType == SortActionType.DELETE }
     val queuedDeleteActions: List<QueuedSortAction> = queuedActions.filter { it.actionType == SortActionType.DELETE }
     val canUndo: Boolean = queuedActions.isNotEmpty() && !isApplying
-    val progressText: String = if (photos.isEmpty()) {
+    val failedCount: Int = queuedActions.count { it.failureReason != null }
+    private val resultCounts = "成功 ${appliedCount} 项，失败 ${failedCount} 项"
+    val progressText: String = if (!isApplying && failedCount > 0) {
+        resultCounts
+    } else if (photos.isEmpty()) {
         "${queuedActions.size} / $totalCount"
     } else {
         "${queuedActions.size + currentIndex + 1} / $totalCount"
     }
+
+    internal fun startApplying() = copy(
+        isApplying = true,
+        appliedCount = 0,
+        queuedActions = queuedActions.map { if (it.failureReason == null) it else it.copy(failureReason = null) },
+        message = null,
+        error = null,
+        shouldReturnAfterApply = false
+    )
+
+    // A failed action stays editable, but only a new confirmation can retry it.
+    internal fun actionsToApply() = queuedActions.filter { it.failureReason == null }
+
+    internal fun applied(actions: List<QueuedSortAction>): SortUiState {
+        val ids = actions.mapTo(hashSetOf()) { it.photo.id }
+        val remaining = queuedActions.filterNot { it.photo.id in ids }
+        return copy(
+            queuedActions = remaining,
+            appliedCount = appliedCount + (queuedActions.size - remaining.size)
+        )
+    }
+
+    internal fun failed(actions: List<QueuedSortAction>, reason: String): SortUiState {
+        val ids = actions.mapTo(hashSetOf()) { it.photo.id }
+        return copy(queuedActions = queuedActions.map {
+            if (it.photo.id in ids) it.copy(failureReason = reason.ifBlank { "操作失败，原因未知" }) else it
+        })
+    }
+
+    internal fun finishApplying(interruption: String? = null): SortUiState {
+        if (queuedActions.isEmpty()) return copy(isApplying = false, message = resultCounts, error = null)
+
+        val reasons = queuedActions.mapNotNull { it.failureReason }.distinct()
+        val unprocessed = queuedActions.size - failedCount
+        val summary = buildString {
+            append(resultCounts)
+            if (unprocessed > 0) append("，${unprocessed} 项未执行")
+            if (interruption != null) append("。$interruption")
+            if (reasons.isNotEmpty()) append("。").append(reasons.joinToString("；"))
+            append("。点“完成”重试")
+        }
+        return copy(isApplying = false, message = null, error = summary, shouldReturnAfterApply = false)
+    }
+
+    internal fun clearMessages() = copy(
+        message = null,
+        error = null,
+        // SortScreen clears the snackbar after it has been shown.
+        shouldReturnAfterApply = message != null && appliedCount > 0 && queuedActions.isEmpty() && !isApplying
+    )
 }
 
 class SortViewModel(
@@ -294,8 +348,8 @@ class SortViewModel(
         executionQueue.clear()
         pendingPermissionAction = null
         pendingPermissionActions = emptyList()
-        _uiState.update { it.copy(isApplying = true, error = null, message = null, shouldReturnAfterApply = false) }
-        viewModelScope.launch { beginBatchExecution(actions) }
+        _uiState.update { it.startApplying() }
+        viewModelScope.launch { beginBatchExecution() }
     }
 
     fun createAlbum(name: String) {
@@ -317,7 +371,7 @@ class SortViewModel(
         _uiState.update { it.copy(pendingPermissionRequest = null) }
 
         if (!granted) {
-            _uiState.update { it.copy(isApplying = false, error = "系统授权请求已取消，待执行操作已保留") }
+            _uiState.update { it.finishApplying("系统授权请求已取消，待执行操作已保留") }
             return
         }
 
@@ -326,16 +380,9 @@ class SortViewModel(
                 PendingOperationType.BATCH_TRASH -> {
                     // Android has already performed the operation. Never issue a follow-up delete.
                     mediaRepository.invalidateAlbums()
-                    val completed = batchActions.mapTo(hashSetOf()) { it.photo.id }
-                    _uiState.update { state ->
-                        state.copy(
-                            queuedActions = state.queuedActions.filterNot { it.photo.id in completed },
-                            appliedCount = state.appliedCount + completed.size,
-                            error = null
-                        )
-                    }
+                    _uiState.update { it.applied(batchActions) }
                     sortHistoryRepository.recordBatch(batchActions.map { it.historyEntry() })
-                    beginBatchExecution(uiState.value.queuedActions)
+                    beginBatchExecution()
                 }
                 PendingOperationType.BATCH_MOVE -> {
                     executionQueue.clear()
@@ -352,10 +399,15 @@ class SortViewModel(
     }
 
     fun clearMessages() {
-        _uiState.update { it.copy(message = null, error = null) }
+        _uiState.update { it.clearMessages() }
     }
 
-    private suspend fun beginBatchExecution(actions: List<QueuedSortAction>) {
+    private suspend fun beginBatchExecution() {
+        val actions = uiState.value.actionsToApply()
+        if (actions.isEmpty()) {
+            _uiState.update { it.finishApplying() }
+            return
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             executionQueue.clear()
             executionQueue.addAll(actions)
@@ -370,7 +422,7 @@ class SortViewModel(
         }
 
         when (val result = mediaRepository.createBatchTrashRequest(deletes.map { it.photo })) {
-            MediaOperationResult.Success -> finishExecutionIfDone()
+            MediaOperationResult.Success -> _uiState.update { it.finishApplying("未收到系统回收确认") }
             is MediaOperationResult.PermissionRequired -> {
                 pendingPermissionActions = deletes
                 _uiState.update {
@@ -383,16 +435,11 @@ class SortViewModel(
                     )
                 }
             }
-            is MediaOperationResult.Failed -> _uiState.update { it.copy(isApplying = false, error = result.message) }
+            is MediaOperationResult.Failed -> _uiState.update { it.failed(deletes, result.message).finishApplying() }
         }
     }
 
     private suspend fun requestBatchWrite(moves: List<QueuedSortAction>) {
-        if (moves.isEmpty()) {
-            finishExecutionIfDone()
-            return
-        }
-
         when (val result = mediaRepository.createBatchWriteRequest(moves.map { it.photo })) {
             MediaOperationResult.Success -> {
                 executionQueue.clear()
@@ -411,7 +458,7 @@ class SortViewModel(
                     )
                 }
             }
-            is MediaOperationResult.Failed -> _uiState.update { it.copy(isApplying = false, error = result.message) }
+            is MediaOperationResult.Failed -> _uiState.update { it.failed(moves, result.message).finishApplying() }
         }
     }
 
@@ -450,8 +497,7 @@ class SortViewModel(
     private suspend fun processNextQueuedAction() {
         val action = if (executionQueue.isEmpty()) null else executionQueue.removeFirst()
         if (action == null) {
-            val remaining = uiState.value.queuedActions
-            if (remaining.isEmpty()) finishExecutionIfDone() else beginBatchExecution(remaining)
+            beginBatchExecution()
             return
         }
 
@@ -459,10 +505,6 @@ class SortViewModel(
             SortActionType.MOVE -> executeMove(action)
             SortActionType.DELETE -> executeLegacyDelete(action)
         }
-    }
-
-    private fun finishExecutionIfDone() {
-        _uiState.update { it.copy(isApplying = false, message = null, shouldReturnAfterApply = true) }
     }
 
     private suspend fun executeMove(action: QueuedSortAction) {
@@ -514,7 +556,7 @@ class SortViewModel(
                 processNextQueuedAction()
             }
             is MediaOperationResult.PermissionRequired -> {
-                _uiState.update { it.copy(isApplying = false, error = "移动仍需要系统授权，待执行操作已保留") }
+                _uiState.update { it.failed(listOf(action), "移动仍需要系统授权").finishApplying() }
             }
             is MediaOperationResult.Failed -> {
                 markActionFailed(action, result.message)
@@ -532,7 +574,7 @@ class SortViewModel(
             }
             is MediaOperationResult.PermissionRequired -> {
                 if (retry) {
-                    _uiState.update { it.copy(isApplying = false, error = "系统未授权删除，待处理更改已保留") }
+                    _uiState.update { it.failed(listOf(action), "系统未授权删除").finishApplying() }
                     return
                 }
                 pendingPermissionAction = action
@@ -570,23 +612,11 @@ class SortViewModel(
     }
 
     private fun markActionApplied(action: QueuedSortAction) {
-        _uiState.update { state ->
-            state.copy(
-                queuedActions = state.queuedActions.removeAction(action),
-                appliedCount = state.appliedCount + 1,
-                error = null
-            )
-        }
+        _uiState.update { it.applied(listOf(action)) }
     }
 
     private fun markActionFailed(action: QueuedSortAction, message: String) {
-        _uiState.update { state ->
-            state.copy(
-                queuedActions = state.queuedActions.removeAction(action),
-                failedCount = state.failedCount + 1,
-                error = message
-            )
-        }
+        _uiState.update { it.failed(listOf(action), message) }
     }
 
     private fun List<QueuedSortAction>.removeAction(action: QueuedSortAction): List<QueuedSortAction> {
