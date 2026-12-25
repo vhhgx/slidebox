@@ -50,6 +50,12 @@ internal fun AccountSheets(work: SyncWorkspace, state: SyncSettingsUiState, vm: 
     when (work.panel) {
         Panel.ACCOUNT -> {
             val draft = form.draft()
+            var show by remember(form) { mutableStateOf(false) }
+            fun endpointChanged() {
+                form.clearStalePassword()
+                if (form.password.isEmpty()) show = false
+                work.clearFeedback()
+            }
             SlideSheet(if (editing) "编辑存储账号" else "添加存储账号", work::close,
                 work.backOrNull(), dock = {
                     SlideButton("测试连接", primary = false, enabled = !work.busy) { test(draft) }
@@ -79,7 +85,7 @@ internal fun AccountSheets(work: SyncWorkspace, state: SyncSettingsUiState, vm: 
                 OptionWrap {
                     SyncProtocol.entries.forEach { choice ->
                         OptionChip(if (choice == SyncProtocol.SMB) "SMB / CIFS" else choice.label,
-                            form.protocol == choice) { if (!work.busy) { form.select(choice); work.clearFeedback() } }
+                            form.protocol == choice) { if (!work.busy) { form.select(choice); endpointChanged() } }
                     }
                 }
                 FormFeedback(work)
@@ -93,23 +99,22 @@ internal fun AccountSheets(work: SyncWorkspace, state: SyncSettingsUiState, vm: 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SlideField(form.host, if (form.protocol == SyncProtocol.WEBDAV) "https://host/dav" else "IP 或主机名",
                             Modifier.weight(1f), KeyboardType.Uri, description = "服务器地址", enabled = !work.busy) {
-                            form.changeHost(it); work.clearFeedback()
+                            form.changeHost(it); endpointChanged()
                         }
                         SlideField(form.port, "端口", Modifier.width(78.dp), KeyboardType.Number, enabled = !work.busy) {
-                            form.port = it; work.clearFeedback()
+                            form.port = it; endpointChanged()
                         }
                     }
                     if (form.protocol == SyncProtocol.SMB) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SlideField(form.share, "共享名", Modifier.weight(1f), enabled = !work.busy) { form.share = it; work.clearFeedback() }
-                            SlideField(form.domain, "域名（可选）", Modifier.weight(1f), enabled = !work.busy) { form.domain = it; work.clearFeedback() }
+                            SlideField(form.share, "共享名", Modifier.weight(1f), enabled = !work.busy) { form.share = it; endpointChanged() }
+                            SlideField(form.domain, "域名（可选）", Modifier.weight(1f), enabled = !work.busy) { form.domain = it; endpointChanged() }
                         }
                     }
-                    SlideField(form.username, "用户名", enabled = !work.busy) { form.username = it; work.clearFeedback() }
-                    var show by remember { mutableStateOf(false) }
+                    SlideField(form.username, "用户名", enabled = !work.busy) { form.username = it; endpointChanged() }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         SlideField(form.password, "密码", Modifier.weight(1f), KeyboardType.Password,
-                            obscure = !show, enabled = !work.busy) { form.password = it; work.clearFeedback() }
+                            obscure = !show, enabled = !work.busy) { form.changePassword(it); work.clearFeedback() }
                         Icon(SlideIcons.Eye, if (show) "隐藏密码" else "显示密码",
                             Modifier.size(28.dp).clickable { show = !show }.padding(5.dp), if (show) Ink.AccentText else Ink.TextMuted)
                     }

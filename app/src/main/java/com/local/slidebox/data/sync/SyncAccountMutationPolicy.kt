@@ -9,6 +9,15 @@ data class SyncRemoteEndpointIdentity(
     val username: String
 ) {
     companion object {
+        fun from(draft: SyncAccountDraft): SyncRemoteEndpointIdentity = SyncRemoteEndpointIdentity(
+            protocol = draft.protocol,
+            host = if (draft.protocol == SyncProtocol.WEBDAV) draft.host.trim() else draft.host.trim().lowercase(),
+            port = draft.port,
+            share = draft.share?.trim()?.takeIf { it.isNotEmpty() },
+            domain = draft.domain?.trim()?.takeIf { it.isNotEmpty() },
+            username = draft.username.trim()
+        )
+
         fun from(account: SyncAccount): SyncRemoteEndpointIdentity = SyncRemoteEndpointIdentity(
             protocol = account.protocol,
             host = if (account.protocol == SyncProtocol.WEBDAV) account.host.trim() else account.host.trim().lowercase(),

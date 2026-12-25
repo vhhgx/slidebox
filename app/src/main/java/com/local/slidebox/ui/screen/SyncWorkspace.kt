@@ -25,13 +25,24 @@ internal class AccountEditor(val original: SyncAccount?) {
     var port by mutableStateOf((original?.port ?: protocol.defaultPort).toString())
     var username by mutableStateOf(original?.username.orEmpty())
     var password by mutableStateOf(original?.password.orEmpty())
+        private set
+    private var passwordEndpoint by mutableStateOf(original?.let { SyncRemoteEndpointIdentity.from(it) })
     var domain by mutableStateOf(original?.domain.orEmpty())
     var share by mutableStateOf(original?.share.orEmpty())
     var root by mutableStateOf(original?.defaultRemoteRoot ?: "/")
 
     fun draft() = SyncAccountDraft(original?.id, name, protocol, host, port.toIntOrNull() ?: 0,
         share.takeIf { protocol == SyncProtocol.SMB }, domain.takeIf { protocol == SyncProtocol.SMB },
-        username, password, root)
+        username, password, passwordEndpoint, root)
+
+    fun changePassword(value: String) {
+        password = value
+        passwordEndpoint = if (value.isEmpty()) null else SyncRemoteEndpointIdentity.from(draft())
+    }
+
+    fun clearStalePassword() {
+        if (!draft().credentialsMatch()) changePassword("")
+    }
 
     fun select(choice: SyncProtocol) {
         if (choice == protocol) return
