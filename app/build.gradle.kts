@@ -5,6 +5,10 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+dependencyLocking {
+    lockAllConfigurations()
+}
+
 android {
     namespace = "com.local.slidebox"
     compileSdk = 35
@@ -54,6 +58,7 @@ android {
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
+    debugImplementation(composeBom)
     androidTestImplementation(composeBom)
 
     implementation("androidx.activity:activity-compose:1.10.0")
