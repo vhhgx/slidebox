@@ -184,6 +184,44 @@ interface SyncLogDao {
     @Query("SELECT * FROM sync_logs WHERE id = :logId")
     suspend fun getLog(logId: String): SyncLogEntity?
 
+    @Query(
+        """
+        UPDATE sync_trash_records
+        SET logId = :logId,
+            updatedAt = :updatedAt
+        WHERE operationId IN (:operationIds)
+          AND status != 'PENDING_AUTHORIZATION'
+        """
+    )
+    suspend fun attachLog(
+        logId: String,
+        operationIds: List<String>,
+        updatedAt: Long
+    ): Int
+
+    @Query("""
+        UPDATE sync_trash_records SET logId = :logId, updatedAt = :updatedAt
+        WHERE operationId IN (:operationIds) AND side = 'LOCAL_MEDIA'
+          AND status = 'PENDING_AUTHORIZATION' AND authorizationBatchId IS NOT NULL AND logId IS NULL
+    """)
+    suspend fun attachPendingLog(logId: String, operationIds: List<String>, updatedAt: Long): Int
+
+    @Transaction
+    suspend fun insertRun(log: SyncLogEntity, details: List<SyncLogDetailEntity>, trashIds: List<String>) {
+        insert(log)
+        if (details.isNotEmpty()) insertDetails(details)
+        val pending = details.asSequence()
+            .filter { it.operationType == "TRASH_LOCAL" && it.status == "PENDING_AUTHORIZATION" }
+            .map { it.operationId }.toSet()
+        check(pending.size == log.pendingAuthorization) { "回收授权明细与待处理数量不一致" }
+        pending.chunked(400).forEach { ids ->
+            check(attachPendingLog(log.id, ids, log.createdAt) == ids.size) { "待授权批次与日志关联失败" }
+        }
+        trashIds.filterNot { it in pending }.chunked(400).forEach { ids ->
+            attachLog(log.id, ids, log.createdAt)
+        }
+    }
+
     @Transaction
     suspend fun saveAuthorizationResult(log: SyncLogEntity, changes: List<SyncLogDetailEntity>) {
         insertDetails(changes)
@@ -328,17 +366,15 @@ interface SyncTrashDao {
         limit: Int = 100
     ): List<SyncTrashRecordEntity>
 
-    @Query(
-        """
-        UPDATE sync_trash_records
-        SET logId = :logId,
-            updatedAt = :updatedAt
-        WHERE operationId IN (:operationIds)
-        """
-    )
-    suspend fun attachLog(
-        logId: String,
-        operationIds: List<String>,
-        updatedAt: Long
-    ): Int
+    @Query("""
+        SELECT t.operationId FROM sync_trash_records AS t
+        WHERE t.side = 'LOCAL_MEDIA' AND t.status = 'PENDING_AUTHORIZATION'
+          AND NOT EXISTS (
+              SELECT 1 FROM sync_logs AS l JOIN sync_log_details AS d ON d.logId = l.id
+              WHERE l.id = t.logId AND l.pendingAuthorization > 0 AND l.pendingAuthorizationResolved = 0
+                AND d.operationId = t.operationId AND d.operationType = 'TRASH_LOCAL'
+                AND d.status = 'PENDING_AUTHORIZATION'
+          )
+    """)
+    suspend fun unlinkedMediaOperationIds(): List<String>
 }

@@ -2277,7 +2277,7 @@ class SyncRepository(
             id = existing?.id ?: operation.id,
             operationId = operation.id,
             authorizationBatchId = authorizationBatchId,
-            logId = existing?.logId,
+            logId = if (authorizationBatchId != null) null else existing?.logId,
             side = side.name,
             accountId = operation.accountId,
             accountName = operation.accountName,
@@ -2350,6 +2350,9 @@ class SyncRepository(
         val authorizationBatchId = UUID.randomUUID().toString()
         return try {
             val existing = trashRecordsByOperation(operationsByPhoto.values.map { it.id })
+            check(existing.values.none { it.statusValue() == SyncTrashStatus.PENDING_AUTHORIZATION }) {
+                "原批次仍在等待核验，请先处理原批次"
+            }
             val current = mediaRepository.scanAlbumForSync(checkNotNull(rule.albumId), rule.localRelativePath.takeIf { rule.mode.inbound })
                 .getOrThrow().associateBy { it.id }
             val records = photos.map { photo ->
@@ -2719,10 +2722,18 @@ class SyncRepository(
         }
     }
 
+    private suspend fun recoverUnlinkedMediaTrash() {
+        // Invoked under the sync lock. Never issue a fresh delete request during recovery.
+        // A query failure leaves the durable batch pending for the next startup.
+        val orphanIds = trashDao.unlinkedMediaOperationIds()
+        if (orphanIds.isNotEmpty()) resolvePendingMediaTrash(orphanIds.toSet(), granted = false)
+    }
+
     private suspend fun recoverInterruptedTrashOperationsLocked(
         now: Long = System.currentTimeMillis(),
         staleAfterMillis: Long = 10L * 60L * 1_000L
     ) {
+        recoverUnlinkedMediaTrash()
         val records = activeTrashRecords.first()
         mediaRestores.recover(records, now, staleAfterMillis)
         records
@@ -3062,32 +3073,26 @@ class SyncRepository(
         operationResults: List<SyncOperationResult> = emptyList(),
         logId: String
     ) {
-        logDao.insert(
-            SyncLogEntity(
-                id = logId,
-                accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.firstOrNull()?.accountId else null,
-                targetId = if (rules.map { it.targetId }.distinct().size == 1) rules.firstOrNull()?.targetId else null,
-                status = status.name,
-                uploads = summary.uploads,
-                downloads = summary.downloads,
-                localTrash = summary.localTrash,
-                remoteTrash = summary.remoteTrash,
-                deletes = summary.deletes,
-                conflicts = summary.conflicts,
-                skipped = summary.skipped,
-                pendingAuthorization = summary.pendingAuthorization,
-                message = summary.toDetailedLogMessage(
-                    primaryMessage = message,
-                    errors = errors,
-                    operationResults = operationResults
-                ),
-                createdAt = System.currentTimeMillis()
-            )
+        val log = SyncLogEntity(
+            id = logId,
+            accountId = if (rules.map { it.accountId }.distinct().size == 1) rules.firstOrNull()?.accountId else null,
+            targetId = if (rules.map { it.targetId }.distinct().size == 1) rules.firstOrNull()?.targetId else null,
+            status = status.name,
+            uploads = summary.uploads,
+            downloads = summary.downloads,
+            localTrash = summary.localTrash,
+            remoteTrash = summary.remoteTrash,
+            deletes = summary.deletes,
+            conflicts = summary.conflicts,
+            skipped = summary.skipped,
+            pendingAuthorization = summary.pendingAuthorization,
+            message = summary.toDetailedLogMessage(
+                primaryMessage = message,
+                errors = errors,
+                operationResults = operationResults
+            ),
+            createdAt = System.currentTimeMillis()
         )
-        val details = operationResults.toLogDetailEntities(logId)
-        if (details.isNotEmpty()) {
-            logDao.insertDetails(details)
-        }
         val trashOperationIds = operationResults
             .asSequence()
             .filter {
@@ -3097,10 +3102,7 @@ class SyncRepository(
             .map { it.operation.id }
             .distinct()
             .toList()
-        if (trashOperationIds.isNotEmpty()) {
-            val timestamp = System.currentTimeMillis()
-            trashOperationIds.chunked(400).forEach { trashDao.attachLog(logId, it, timestamp) }
-        }
+        logDao.insertRun(log, operationResults.toLogDetailEntities(logId), trashOperationIds)
     }
 
     private suspend fun tryLogSyncResult(
@@ -3493,6 +3495,16 @@ class SyncRepository(
             operationResults,
             logId
         )
+        if (logError != null && pendingTrashRequests.isNotEmpty()) {
+            pendingTrashRequests.clear()
+            try {
+                recoverUnlinkedMediaTrash()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // The next startup retries reconciliation from the persisted batch.
+            }
+        }
         val audit = SyncRunFinalizer.finalize(
             operationResults = operationResults,
             directErrors = errors,

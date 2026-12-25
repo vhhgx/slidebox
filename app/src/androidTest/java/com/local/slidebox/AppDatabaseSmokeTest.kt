@@ -143,6 +143,75 @@ class AppDatabaseSmokeTest {
     }
 
     @Test
+    fun pendingMediaSurvivesInterruptedRegistrationAndLogFailures() = runBlocking {
+        val log = SyncLogEntity(
+            id = "log-1",
+            accountId = "account-1",
+            targetId = "target-1",
+            status = "FAILED",
+            uploads = 1,
+            downloads = 0,
+            localTrash = 0,
+            remoteTrash = 0,
+            deletes = 0,
+            conflicts = 0,
+            skipped = 1,
+            pendingAuthorization = 1,
+            pendingAuthorizationResolved = false,
+            message = "测试失败",
+            createdAt = 1L
+        )
+        val detail = SyncLogDetailEntity(
+            id = "log-1:op-1:0",
+            logId = log.id,
+            sortOrder = 0,
+            operationId = "op-1",
+            ruleId = "rule-1",
+            accountId = "account-1",
+            accountName = "测试 SMB",
+            targetId = "target-1",
+            targetName = "相机",
+            operationType = "TRASH_LOCAL",
+            riskType = "COPY",
+            status = "PENDING_AUTHORIZATION",
+            displayName = "IMG_0001.jpg",
+            sourcePath = "content://media/1",
+            destinationPath = "/slidebox/camera/IMG_0001.jpg",
+            size = 42L,
+            prerequisiteOperationIds = "",
+            message = "连接失败"
+        )
+
+        val logs = database.syncLogDao()
+        val trash = database.syncTrashDao()
+        val id = detail.operationId
+        val row = trashRecord("photo", id, "PENDING_AUTHORIZATION", null, "batch")
+            .copy(side = "LOCAL_MEDIA", logId = null)
+        trash.upsert(row)
+        assertEquals(listOf(id), trash.unlinkedMediaOperationIds())
+
+        val sqlite = database.openHelper.writableDatabase
+        for (statement in listOf("INSERT ON sync_logs", "INSERT ON sync_log_details", "UPDATE ON sync_trash_records")) {
+            sqlite.execSQL("CREATE TRIGGER fault BEFORE $statement BEGIN SELECT RAISE(ABORT, 'fault'); END")
+            try {
+                check(runCatching { logs.insertRun(log, listOf(detail), listOf(id)) }.isFailure)
+                assertEquals(null, logs.getLog(log.id))
+                assertEquals(emptyList<SyncLogDetailEntity>(), logs.getDetailsForLog(log.id))
+                assertEquals(listOf(id), trash.unlinkedMediaOperationIds())
+                assertEquals("batch", trash.getByOperationId(id)?.authorizationBatchId)
+            } finally {
+                sqlite.execSQL("DROP TRIGGER fault")
+            }
+        }
+        val missing = detail.copy(operationId = "unknown")
+        check(runCatching { logs.insertRun(log, listOf(missing), listOf("unknown")) }.isFailure)
+        assertEquals(null, logs.getLog(log.id))
+        logs.insertRun(log, listOf(detail), listOf(id))
+        assertEquals(log.id, trash.getByOperationId(id)?.logId)
+        assertEquals(emptyList<String>(), trash.unlinkedMediaOperationIds())
+    }
+
+    @Test
     fun currentSchemaStoresAndTransitionsTrashRecords() = runBlocking {
         val dao = database.syncTrashDao()
         val expired = trashRecord(
