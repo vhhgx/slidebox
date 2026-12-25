@@ -93,17 +93,32 @@ internal object RuleScheduler {
     fun onOpen(app: PhotoSorterApp) {
         scope.launch {
             val value = SyncPreferences.get(app)
-            if (value.enabled && value.trigger == EventTrigger.OPEN) enqueue(app, WakeReason.EVENT, EventTrigger.OPEN)
+            if (value.enabled && value.trigger == EventTrigger.OPEN) enqueue(app, WakeReason.EVENT, value)
         }
     }
 
-    fun enqueue(context: Context, reason: WakeReason, event: EventTrigger? = null) {
-        val constraints = Constraints.Builder()
-        if (reason != WakeReason.EVENT) constraints.setRequiredNetworkType(NetworkType.CONNECTED)
-        val request = OneTimeWorkRequestBuilder<SyncWorker>()
-            .setInputData(workDataOf(REASON to reason.name, EVENT to event?.name.orEmpty()))
-            .setConstraints(constraints.build()).build()
+    suspend fun enqueue(context: Context, reason: WakeReason, event: SyncAdvanced? = null) {
+        val action = event?.action ?: EventAction.CHECK
+        val settings = if (action == EventAction.CHECK) {
+            SyncScheduler.getScheduleSettings(context)
+        } else SyncScheduleSettings.DEFAULT
+        val rules = if (settings.wifiOnly) {
+            (context.applicationContext as PhotoSorterApp).syncRepository.rules.first()
+        } else emptyList()
+        val request = wakeRequest(reason, settings, rules, event)
         WorkManager.getInstance(context).enqueueUniqueWork("slidebox-wake-${reason.name}", ExistingWorkPolicy.KEEP, request)
+    }
+
+    internal fun wakeRequest(
+        reason: WakeReason,
+        settings: SyncScheduleSettings,
+        rules: List<SyncRule>,
+        event: SyncAdvanced? = null
+    ): OneTimeWorkRequest {
+        val network = settings.requiredNetworkType(reason, rules, event?.action ?: EventAction.CHECK)
+        return OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInputData(workDataOf(REASON to reason.name, EVENT to event?.trigger?.name.orEmpty()))
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(network).build()).build()
     }
 
     private suspend fun watchEvent(app: PhotoSorterApp, trigger: EventTrigger) {
@@ -146,12 +161,13 @@ internal object RuleScheduler {
         val now = if (prefs.trigger == EventTrigger.WIFI) status.wifi && status.ssid == prefs.wifi else status.charging
         val store = context.getSharedPreferences("sync_event_state", Context.MODE_PRIVATE)
         val identity = prefs.trigger.name + "/" + prefs.action.name + "/" + prefs.wifi.hashCode()
-        synchronized(eventLock) {
+        val triggered = synchronized(eventLock) {
             val previous = store.getBoolean("active", false)
             val unchanged = store.getString("trigger", "") == identity
             store.edit().putBoolean("active", now).putString("trigger", identity).apply()
-            if (now && !previous && unchanged) enqueue(context, WakeReason.EVENT, prefs.trigger)
+            now && !previous && unchanged
         }
+        if (triggered) enqueue(context, WakeReason.EVENT, prefs)
     }
 }
 

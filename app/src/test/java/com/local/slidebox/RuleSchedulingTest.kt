@@ -1,5 +1,6 @@
 package com.local.slidebox
 
+import androidx.work.NetworkType
 import com.local.slidebox.data.sync.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -48,6 +49,55 @@ class RuleSchedulingTest {
         val hourly = weekly.copy(options = SyncRuleOptions(frequency = RuleFrequency.HOURLY))
         assertTrue(RuleScheduling.due(hourly.copy(lastSyncAt = now - 3_600_000), WakeReason.CUSTOM, now))
         assertFalse(RuleScheduling.due(hourly.copy(lastSyncAt = now - 900_000), WakeReason.CUSTOM, now))
+    }
+
+    @Test fun periodicAndImmediateSyncRequireUnmeteredWifi() {
+        // Both SyncScheduler requests use the worker's default GLOBAL wake.
+        assertGlobalNetworkPolicy(WakeReason.GLOBAL)
+    }
+
+    @Test fun mediaAndEventSyncRequireUnmeteredWifi() {
+        assertGlobalNetworkPolicy(WakeReason.MEDIA)
+        assertGlobalNetworkPolicy(WakeReason.EVENT)
+    }
+
+    private fun assertGlobalNetworkPolicy(reason: WakeReason) {
+        val instant = rule.copy(options = SyncRuleOptions(instant = true, network = RuleNetwork.ANY))
+        val restricted = SyncScheduleSettings(wifiOnly = true)
+        val unrestricted = SyncScheduleSettings.DEFAULT
+        assertTrue(RuleScheduling.eligible(instant, globalEnabled = true))
+        assertTrue(RuleScheduling.due(instant, reason, now))
+        assertEquals(NetworkType.UNMETERED, restricted.requiredNetworkType(reason, listOf(instant)))
+        assertEquals(NetworkType.CONNECTED, unrestricted.requiredNetworkType(reason, listOf(instant)))
+
+        val networks = listOf(
+            home.copy(unmetered = false) to false,
+            home to true,
+            home.copy(wifi = false, ssid = null) to false,
+            home.copy(connected = false, wifi = false, ssid = null, unmetered = false) to false
+        )
+        for ((conditions, allowed) in networks) {
+            assertEquals("$reason restricted: $conditions", allowed,
+                RuleScheduling.allowed(instant, restricted, conditions))
+            assertEquals("$reason unrestricted: $conditions", conditions.connected,
+                RuleScheduling.allowed(instant, unrestricted, conditions))
+        }
+    }
+
+    @Test fun sharedWakesKeepIndependentRulesAndLocalActionsAvailable() {
+        val instant = rule.copy(options = SyncRuleOptions(instant = true, network = RuleNetwork.ANY))
+        val custom = weekly.copy(options = weekly.options.copy(instant = true, network = RuleNetwork.ANY))
+        val metered = home.copy(unmetered = false)
+        for (reason in listOf(WakeReason.MEDIA, WakeReason.EVENT)) {
+            assertEquals(NetworkType.CONNECTED, global.requiredNetworkType(reason, listOf(instant, custom)))
+            assertFalse(RuleScheduling.allowed(instant, global, metered))
+            assertTrue(RuleScheduling.allowed(custom, global, metered))
+        }
+        // A custom rule without media changes enabled does not share the media wake.
+        assertEquals(NetworkType.UNMETERED, global.requiredNetworkType(WakeReason.MEDIA, listOf(instant, weekly)))
+        for (action in listOf(EventAction.REMIND, EventAction.BACKUP)) {
+            assertEquals(NetworkType.NOT_REQUIRED, global.requiredNetworkType(WakeReason.EVENT, listOf(instant), action))
+        }
     }
 
     @Test fun unknownWifiAndUnmetConstraintsDoNotPermitTransfer() {

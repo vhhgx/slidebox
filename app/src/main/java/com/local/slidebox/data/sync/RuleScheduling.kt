@@ -31,8 +31,10 @@ internal object RuleScheduling {
         val o = rule.options
         if (!conditions.connected || (!o.roaming && conditions.roaming) ||
             (o.vpn && !conditions.vpn) || (o.charging && !conditions.charging)) return false
-        if (o.frequency == RuleFrequency.GLOBAL &&
-            ((global.wifiOnly && !conditions.wifi) || (global.chargingOnly && !conditions.charging))) return false
+        if (o.frequency == RuleFrequency.GLOBAL) {
+            if (global.wifiOnly && (!conditions.wifi || !conditions.unmetered)) return false
+            if (global.chargingOnly && !conditions.charging) return false
+        }
         return when (o.network) {
             RuleNetwork.ANY -> true
             RuleNetwork.WIFI -> conditions.wifi

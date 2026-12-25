@@ -19,6 +19,25 @@ import java.util.concurrent.TimeUnit
 
 private val Context.syncPreferencesDataStore by preferencesDataStore(name = "sync_preferences")
 
+// WorkManager can enforce cost, but only RuleScheduling.allowed can also check the transport.
+internal fun SyncScheduleSettings.requiredNetworkType(
+    reason: WakeReason,
+    rules: List<SyncRule> = emptyList(),
+    action: EventAction = EventAction.CHECK
+): NetworkType {
+    if (reason == WakeReason.EVENT && action != EventAction.CHECK) return NetworkType.NOT_REQUIRED
+    if (!wifiOnly || reason == WakeReason.CUSTOM) return NetworkType.CONNECTED
+    // A shared wake must not block independent rules. The worker checks each rule again.
+    if (reason == WakeReason.MEDIA || reason == WakeReason.EVENT) {
+        val now = System.currentTimeMillis()
+        val hasIndependentRule = rules.any {
+            RuleScheduling.eligible(it, globalEnabled = false) && RuleScheduling.due(it, reason, now)
+        }
+        if (hasIndependentRule) return NetworkType.CONNECTED
+    }
+    return NetworkType.UNMETERED
+}
+
 object SyncScheduler {
     private const val WORK_NAME = "slidebox-background-two-way-sync"
     private const val IMMEDIATE_WORK_NAME = "slidebox-background-two-way-sync-now"
@@ -103,7 +122,15 @@ object SyncScheduler {
     }
 
     private fun enqueuePeriodic(context: Context, settings: SyncScheduleSettings) {
-        val request = PeriodicWorkRequestBuilder<SyncWorker>(settings.interval.minutes.toLong(), TimeUnit.MINUTES)
+        WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
+            WORK_NAME,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            periodicRequest(settings)
+        )
+    }
+
+    internal fun periodicRequest(settings: SyncScheduleSettings) =
+        PeriodicWorkRequestBuilder<SyncWorker>(settings.interval.minutes.toLong(), TimeUnit.MINUTES)
             // setEnabled separately schedules the first pass. Avoid two runs on activation.
             .setInitialDelay(settings.interval.minutes.toLong(), TimeUnit.MINUTES)
             .setConstraints(buildConstraints(settings))
@@ -113,12 +140,6 @@ object SyncScheduler {
                 TimeUnit.SECONDS
             )
             .build()
-        WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
-            WORK_NAME,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            request
-        )
-    }
 
     fun cancel(context: Context) {
         WorkManager.getInstance(context.applicationContext).apply {
@@ -128,7 +149,15 @@ object SyncScheduler {
     }
 
     private fun enqueueImmediate(context: Context, settings: SyncScheduleSettings) {
-        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+            IMMEDIATE_WORK_NAME,
+            ExistingWorkPolicy.KEEP,
+            immediateRequest(settings)
+        )
+    }
+
+    internal fun immediateRequest(settings: SyncScheduleSettings) =
+        OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(buildConstraints(settings))
             .setBackoffCriteria(
                 androidx.work.BackoffPolicy.EXPONENTIAL,
@@ -136,18 +165,10 @@ object SyncScheduler {
                 TimeUnit.SECONDS
             )
             .build()
-        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-            IMMEDIATE_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
-            request
-        )
-    }
 
     private fun buildConstraints(settings: SyncScheduleSettings): Constraints =
         Constraints.Builder()
-            .setRequiredNetworkType(
-                if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
-            )
+            .setRequiredNetworkType(settings.requiredNetworkType(WakeReason.GLOBAL))
             .setRequiresCharging(settings.chargingOnly)
             .build()
 }

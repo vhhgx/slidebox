@@ -104,7 +104,7 @@ internal fun GlobalSheets(work: SyncWorkspace, state: SyncSettingsUiState, vm: S
             if (inherited) {
                 SlideLabel("沿用的全局限制")
                 OptionsGrid(2) { i ->
-                    if (i == 0) ConditionTile("仅 Wi-Fi", "非计费网络", schedule.wifiOnly) {
+                    if (i == 0) ConditionTile("仅非计费 Wi-Fi", "沿用全局的规则", schedule.wifiOnly) {
                         vm.setSyncScheduleSettings(schedule.copy(wifiOnly = it))
                     } else ConditionTile("仅充电时", "后台同步", schedule.chargingOnly) {
                         vm.setSyncScheduleSettings(schedule.copy(chargingOnly = it))
