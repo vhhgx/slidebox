@@ -134,7 +134,20 @@ interface SyncFileStateDao {
 
 @Dao
 interface SyncLogDao {
-    @Query("SELECT * FROM sync_logs ORDER BY createdAt DESC LIMIT :limit")
+    // Keep every actionable trash authorization reachable even after its log ages out.
+    @Query(
+        """
+        SELECT * FROM (
+            SELECT * FROM sync_logs ORDER BY createdAt DESC LIMIT :limit
+        )
+        UNION
+        SELECT * FROM sync_logs WHERE id IN (
+            SELECT logId FROM sync_trash_records
+            WHERE status = 'PENDING_AUTHORIZATION' AND logId IS NOT NULL
+        )
+        ORDER BY createdAt DESC
+        """
+    )
     fun observeLogs(limit: Int = 50): Flow<List<SyncLogEntity>>
 
     @Query("SELECT * FROM sync_log_details WHERE logId = :logId ORDER BY sortOrder ASC")
