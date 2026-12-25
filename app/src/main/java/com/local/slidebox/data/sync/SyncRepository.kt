@@ -31,7 +31,9 @@ import com.local.slidebox.data.sync.remote.RemoteFileEntry
 import com.local.slidebox.data.sync.remote.childRemotePath
 import com.local.slidebox.data.sync.remote.hasUnsafeRemotePathSegments
 import com.local.slidebox.data.sync.remote.normalizeRemotePath
+import com.local.slidebox.data.sync.remote.remoteSyncFilePathSafetyError
 import com.local.slidebox.data.sync.security.PasswordCipher
+import com.local.slidebox.util.MediaStoreHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -451,10 +453,12 @@ class SyncRepository(
                 )
             }
             val detailsByOperationId = logDao.getDetailsForLog(logId)
-                .mapNotNull { it.toOperationResult() }
-                .associateBy { it.operation.id }
+                .groupBy { it.operationId }
+                .mapNotNull { (id, rows) -> rows.singleOrNull()?.toOperationResult()?.let { id to it } }
+                .toMap()
             val now = System.currentTimeMillis()
             val visibleRecords = mutableListOf<SyncTrashRecordEntity>()
+            val verifiedRecords = mutableListOf<SyncTrashRecordEntity>()
             val unresolvedRecords = mutableListOf<SyncTrashRecordEntity>()
             val errors = mutableListOf<String>()
             val confirmedOperationIds = mutableSetOf<String>()
@@ -519,10 +523,30 @@ class SyncRepository(
             val pendingRequests = mutableListOf<SyncPendingTrashRequest>()
             visibleRecords
                 .groupBy { it.authorizationBatchId ?: it.id }
-                .forEach { (batchId, batchRecords) ->
-                    val uris = batchRecords.mapNotNull { record ->
-                        record.trashPath?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+                .forEach { (batchId, candidates) ->
+                    suspend fun reject(record: SyncTrashRecordEntity, reason: String) {
+                        val message = "$reason，已停止回收：${record.displayName}"
+                        errors += message
+                        failedOperationMessages[record.operationId] = message
+                        trashDao.upsert(record.copy(
+                            status = SyncTrashStatus.FAILED.name,
+                            updatedAt = System.currentTimeMillis(),
+                            lastError = message
+                        ))
                     }
+                    // Finish network I/O before the final read of the originals.
+                    val batchRecords = candidates.filter { record ->
+                        val failure = pendingTransferFailure(record, detailsByOperationId)
+                        if (failure != null) reject(record, failure)
+                        failure == null
+                    }.filter { record ->
+                        val failure = pendingSourceFailure(record)
+                        if (failure != null) reject(record, failure)
+                        failure == null
+                    }
+                    if (batchRecords.isEmpty()) return@forEach
+                    verifiedRecords += batchRecords
+                    val uris = batchRecords.map { Uri.parse(requireNotNull(it.trashPath)) }
                     when (val request = mediaRepository.createTrashRequestForUris(uris)) {
                         is MediaOperationResult.PermissionRequired -> pendingRequests += SyncPendingTrashRequest(
                             batchId = batchId,
@@ -534,11 +558,11 @@ class SyncRepository(
                     }
                 }
 
-            val pendingRecords = visibleRecords + unresolvedRecords
+            val pendingRecords = verifiedRecords + unresolvedRecords
             val operationResults = records.mapNotNull { record ->
                 val historical = detailsByOperationId[record.operationId] ?: return@mapNotNull null
                 when {
-                    record in visibleRecords || record in unresolvedRecords -> historical.copy(
+                    record in pendingRecords -> historical.copy(
                         status = SyncOperationStatus.PENDING_AUTHORIZATION,
                         message = record.lastError ?: "等待系统回收站确认"
                     )
@@ -554,6 +578,8 @@ class SyncRepository(
             }
             val pendingCount = pendingRecords.size
             val message = when {
+                pendingRequests.isNotEmpty() && failedOperationMessages.isNotEmpty() ->
+                    "还有 $pendingCount 个文件等待系统回收站确认。${failedOperationMessages.values.first()}"
                 pendingRequests.isNotEmpty() -> "还有 $pendingCount 个文件等待系统回收站确认"
                 pendingCount > 0 -> "仍有 $pendingCount 个文件无法重建系统回收请求"
                 errors.isNotEmpty() -> errors.first()
@@ -577,6 +603,109 @@ class SyncRepository(
         } finally {
             syncInProgress.set(false)
         }
+    }
+
+    private fun currentMediaPhoto(uri: Uri): PhotoItem? =
+        context.contentResolver.query(uri, MediaStoreHelper.imageProjection, null, null, null)?.use { cursor ->
+            if (cursor.count != 1 || !cursor.moveToFirst()) return@use null
+            MediaStoreHelper.photoFromCursor(cursor).takeIf { it.uri == uri }
+        }
+
+    private fun mediaOriginalPath(photo: PhotoItem): String =
+        listOfNotNull(photo.relativePath?.trim('/')?.takeIf { it.isNotBlank() }, photo.displayName)
+            .joinToString("/")
+
+    private fun pendingSourceFailure(record: SyncTrashRecordEntity): String? {
+        val photo = try {
+            currentMediaPhoto(Uri.parse(requireNotNull(record.trashPath)))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        } ?: return "无法核验原图身份"
+        if (photo.displayName != record.displayName || mediaOriginalPath(photo) != record.originalPath ||
+            photo.size != record.size || photo.size <= 0
+        ) return "原图位置或大小已变化"
+        val hash = photoHash(photo) ?: return "无法读取原图内容"
+        return if (MediaTrashAuthorization.sourceFingerprint(photo, hash) == record.contentHash) null
+        else "原图身份、修改时间或内容已变化"
+    }
+
+    private suspend fun pendingTransferFailure(
+        record: SyncTrashRecordEntity,
+        details: Map<String, SyncOperationResult>
+    ): String? {
+        val result = details[record.operationId] ?: return "缺少有效的回收日志"
+        val trash = result.operation
+        if (record.sideValue() != SyncTrashSide.LOCAL_MEDIA ||
+            result.status != SyncOperationStatus.PENDING_AUTHORIZATION ||
+            trash.type != SyncOperationType.TRASH_LOCAL || trash.riskType != SyncRiskType.SOURCE_TRASH ||
+            trash.ruleId != record.ruleId || trash.accountId != record.accountId || trash.targetId != record.targetId ||
+            trash.sourcePath != record.displayName || trash.displayName != record.displayName || trash.size != record.size
+        ) return "回收日志与原图记录不符"
+        val fingerprint = record.contentHash?.takeIf { it.startsWith("media-v1:") }
+            ?: return "缺少原图校验信息，请重新同步"
+        val transfers = trash.prerequisiteOperationIds.map { id ->
+            details[id]?.takeIf { it.status == SyncOperationStatus.SUCCESS }?.operation
+                ?: return "缺少已成功的传输记录"
+        }
+        if (transfers.none { it.ruleId == trash.ruleId && it.accountId == trash.accountId }) {
+            return "无法确认对应的传输副本"
+        }
+        for (transfer in transfers) {
+            try {
+                val failure = verifyPendingTransfer(record, transfer, fingerprint.substringAfterLast(':'))
+                if (failure != null) return failure
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                return "传输目标不可访问，无法核验副本"
+            }
+        }
+        return null
+    }
+
+    private suspend fun verifyPendingTransfer(
+        record: SyncTrashRecordEntity,
+        transfer: SyncOperation,
+        originalHash: String
+    ): String? {
+        val rule = ruleDao.getRuleById(transfer.ruleId)?.toModel() ?: return "传输规则不存在"
+        if (!rule.enabled || rule.targetType != SyncTargetType.ALBUM || rule.targetId != record.targetId ||
+            rule.accountId != transfer.accountId || transfer.targetId != record.targetId ||
+            transfer.riskType != SyncRiskType.COPY
+        ) return "传输目标已变化"
+        val remotePath = when (transfer.type) {
+            SyncOperationType.UPLOAD_LOCAL_TO_REMOTE -> {
+                if (rule.mode != SyncMode.PHONE_TO_REMOTE_MOVE || transfer.sourcePath != record.displayName ||
+                    transfer.size != record.size || transfer.destinationPath != childRemotePath(rule.remotePath, record.displayName)
+                ) return "上传记录与原图或目标不符"
+                transfer.destinationPath
+            }
+            SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL -> {
+                if (rule.mode != SyncMode.TWO_WAY || rule.id != record.ruleId ||
+                    transfer.sourcePath != childRemotePath(rule.remotePath, transfer.displayName)
+                ) return "下载记录与传输目标不符"
+                transfer.sourcePath
+            }
+            else -> return "无法确认传输类型"
+        } ?: return "缺少传输路径"
+        if (remoteSyncFilePathSafetyError(remotePath) != null) return "传输路径无效"
+        val account = accountDao.getAccount(transfer.accountId) ?: return "传输账号不存在"
+        val client = remoteClientFactory.create(account.toModel(passwordCipher.decrypt(account.encryptedPassword)))
+        val files = client.listFiles(remotePath.substringBeforeLast('/').ifBlank { "/" }).getOrThrow()
+        val file = files.singleOrNull { !it.isDirectory && normalizeRemotePath(it.path) == remotePath }
+            ?: return "远端文件缺失或不唯一"
+        if (file.size != transfer.size || file.size <= 0) return "远端文件大小已变化"
+        val remoteHash = client.download(remotePath).getOrThrow().use { SyncContentHasher.sha256(it) }
+        if (transfer.type == SyncOperationType.UPLOAD_LOCAL_TO_REMOTE) {
+            return if (remoteHash == originalHash) null else "远端备份内容已变化"
+        }
+        val albumId = rule.albumId ?: return "下载目标相册不存在"
+        val copy = mediaRepository.scanAlbumForSync(albumId).getOrThrow().singleOrNull {
+            it.uri.toString() != record.trashPath && it.displayName == transfer.destinationPath && it.size == transfer.size
+        } ?: return "下载副本缺失或已变化"
+        return if (photoHash(copy) == remoteHash) null else "无法确认下载副本内容"
     }
 
     suspend fun retryPlanForLog(logId: String): SyncRetryPlan = withContext(Dispatchers.IO) {
@@ -1990,7 +2119,8 @@ class SyncRepository(
         originalPath: String,
         treeUri: String?,
         trashPath: String? = null,
-        authorization: MediaTrashAuthorization? = null
+        authorization: MediaTrashAuthorization? = null,
+        contentHash: String? = null
     ): Result<SyncTrashRecordEntity> = runCatching {
         val existing = trashDao.getByOperationId(operation.id)
         if (existing?.statusValue() in setOf(SyncTrashStatus.RESTORED, SyncTrashStatus.PURGED)) {
@@ -2018,7 +2148,7 @@ class SyncRepository(
             restoredPath = null,
             displayName = operation.displayName,
             size = operation.size,
-            contentHash = null,
+            contentHash = contentHash,
             status = SyncTrashStatus.MOVING.name,
             createdAt = existing?.createdAt ?: now,
             trashedAt = null,
@@ -2064,6 +2194,13 @@ class SyncRepository(
     }
 
     internal class MediaTrashAuthorization(private val logId: String) {
+        companion object {
+            // Log details omit source timestamps. Bind the MediaStore identity and dates
+            // to the digest in the LOCAL_MEDIA record so they survive a process restart.
+            fun sourceFingerprint(photo: PhotoItem, hash: String): String =
+                "media-v1:${photo.id}:${photo.dateAdded}:${photo.dateModified}:$hash"
+        }
+
         val batchId: String = UUID.randomUUID().toString()
 
         fun pending(record: SyncTrashRecordEntity) = record.copy(
@@ -2089,17 +2226,21 @@ class SyncRepository(
             photos.forEach { photo ->
                 val operation = operationsByPhoto[photo]
                     ?: error("系统回收计划不存在：${photo.displayName}")
-                val relativeParent = photo.relativePath?.trim('/')?.takeIf { it.isNotBlank() }
-                val originalPath = listOfNotNull(relativeParent, photo.displayName)
-                    .joinToString("/")
-                    .ifBlank { photo.displayName }
+                val current = currentMediaPhoto(photo.uri)
+                check(current != null && current.id == photo.id && current.displayName == photo.displayName &&
+                    current.relativePath == photo.relativePath && current.dateAdded == photo.dateAdded &&
+                    current.size == photo.size && current.dateModified == photo.dateModified &&
+                    current.size == operation.size && current.dateModified == operation.sourceModifiedAt
+                ) { "原图已变化：${photo.displayName}" }
+                val hash = photoHash(current) ?: error("无法读取原图：${photo.displayName}")
                 records += prepareTrashRecord(
                     operation = operation,
                     side = SyncTrashSide.LOCAL_MEDIA,
-                    originalPath = originalPath,
+                    originalPath = mediaOriginalPath(current),
                     treeUri = null,
                     trashPath = photo.uri.toString(),
-                    authorization = authorization
+                    authorization = authorization,
+                    contentHash = MediaTrashAuthorization.sourceFingerprint(current, hash)
                 ).getOrThrow()
             }
             Result.success(MediaTrashBatchTracking(authorization.batchId, records))
