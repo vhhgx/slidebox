@@ -18,13 +18,22 @@ data class ScreenshotConfig(
     val since: Long = 0,
     val revision: String = "",
     val customApi: Boolean = false,
-    val confirmedTarget: String = ""
+    val confirmedTarget: String = "",
+    val rules: List<ArchiveRule> = emptyList(),
+    val delayMinutes: Int = 30,
+    val wifiOnly: Boolean = false,
+    val original: OriginalPolicy = OriginalPolicy.ASK
 ) {
     val activeRemoteAccountId: String?
         get() = accountId.takeIf { enabled && it.isNotBlank() }
 
+    val remoteIds: Set<String>
+        get() = if (!enabled) emptySet() else if (rules.isEmpty()) setOfNotNull(activeRemoteAccountId)
+            else rules.filter { it.action == ShotAction.UPLOAD }.map { it.account }.toSet()
+
     val canSchedule: Boolean
-        get() = enabled && (accountId.isEmpty() || confirmedTarget.isNotEmpty())
+        get() = enabled && if (rules.isEmpty()) accountId.isEmpty() || confirmedTarget.isNotEmpty()
+            else rules.all { it.action != ShotAction.UPLOAD || it.account.isNotBlank() && it.target.isNotBlank() }
 
     fun matchesTarget(account: SyncAccount?): Boolean =
         account != null && accountId.isNotBlank() && account.id == accountId &&
