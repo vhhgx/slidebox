@@ -39,6 +39,19 @@ android {
                 "proguard-rules.pro"
             )
         }
+
+        // Opt-in, signed with the same local key as Slidebox QA. Keep production artifacts separate.
+        if (providers.gradleProperty("slideboxPerformanceQa").orNull == "true") {
+            create("performanceQa") {
+                initWith(getByName("release"))
+                matchingFallbacks += "release"
+                isDebuggable = false
+                signingConfig = signingConfigs.getByName("debug")
+                applicationIdSuffix = ".foldersync.qa"
+                versionNameSuffix = "-foldersync-qa-performance"
+                manifestPlaceholders["appLabel"] = "Slidebox QA"
+            }
+        }
     }
 
     compileOptions {
