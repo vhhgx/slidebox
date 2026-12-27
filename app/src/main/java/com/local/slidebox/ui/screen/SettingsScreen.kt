@@ -59,6 +59,17 @@ fun SettingsScreen(
         SlideHeader("偏好与保护", "设置")
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp, 6.dp, 18.dp, 8.dp),
             Arrangement.spacedBy(12.dp)) {
+            val textSize = LocalTextSize.current
+            SlideGroup {
+                Column(Modifier.padding(12.dp)) {
+                    SlideText("界面字号", 14, 600)
+                    OptionWrap {
+                        listOf("标准", "舒适", "大号", "特大").forEachIndexed { index, title ->
+                            OptionChip(title, textSize.intValue == index) { textSize.intValue = index }
+                        }
+                    }
+                }
+            }
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), Arrangement.spacedBy(10.dp)) {
                 StatusTile(SlideIcons.Gallery, permission.first, "照片权限",
                     if (mediaManagementAvailable && photoReadAccess == PhotoReadAccess.FULL) "访问与回收确认 ›" else permission.second,

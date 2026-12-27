@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) com.local.slidebox.data.sync.RuleScheduler.onOpen(app)
         setContent {
             CompositionLocalProvider(LocalAppContainer provides app) {
-                PhotoSorterTheme {
+                com.local.slidebox.ui.component.AppTextScale { PhotoSorterTheme {
                     AppNavGraph(
                         photoReadAccess = photoReadAccess,
                         requestPermission = { onResult ->
@@ -68,7 +68,7 @@ class MainActivity : ComponentActivity() {
                         screenshotRequestId = screenshotRequestId,
                         syncSettingsRequestId = syncSettingsRequestId
                     )
-                }
+                } }
             }
         }
     }
