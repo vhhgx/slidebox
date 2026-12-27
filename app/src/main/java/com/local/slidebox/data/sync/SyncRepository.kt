@@ -460,10 +460,16 @@ class SyncRepository(
     }
 
     internal suspend fun runManual(request: ManualRequest): ManualState.Outcome = withContext(Dispatchers.IO) {
-        require(request.rules.isNotEmpty() && request.confirmed == null && request.retry == null)
+        require(request.rules.isNotEmpty() && request.retry == null)
+        val confirmed = request.confirmed
+        if (confirmed != null) {
+            require(confirmed.planFingerprint.isNotEmpty() && !confirmed.hasBlockingErrors() &&
+                confirmed.deletionGuard.isApprovedBy(request.approval))
+        }
         val started = System.nanoTime()
         try {
-            val outcome = runRules(request.rules, request.policies, runAt = request.runAt, manual = request)
+            val outcome = runRules(request.rules, request.policies, request.approval, confirmed?.planFingerprint,
+                request.runAt, confirmed?.reviewedAlbums.orEmpty(), manual = request)
             if (outcome is ManualState.Finished) recordFeedback(request.rules, outcome.result, started)
             outcome
         } finally {
@@ -1172,7 +1178,7 @@ class SyncRepository(
         val rules = retryPlan.operations
             .map { it.ruleId }
             .distinct()
-            .mapNotNull { ruleId -> ruleDao.getRuleById(ruleId)?.toModel() }
+            .mapNotNull { ruleId -> ruleDao.getRuleById(ruleId)?.toModel()?.forManualSync() }
         return rules.map { rule ->
             val accountRow = accountDao.getAccount(rule.accountId)
             if (accountRow == null) {
@@ -3377,7 +3383,11 @@ class SyncRepository(
                 // Recheck under the same lock used by rule editing. Paused rules can still be
                 // run manually, but a queued request cannot outlive an edit, deletion or archive.
                 val current = ruleDao.allRules().associateBy { it.id }
-                if (inputRules.any { it.options.archived || it.options.invalid || current[it.id]?.toModel() != it }) {
+                if (inputRules.any { rule ->
+                    val saved = current[rule.id]?.toModel()
+                    rule.options.archived || rule.options.invalid ||
+                        (saved != rule && (manual == null || saved?.forManualSync() != rule))
+                }) {
                     return@withContext stop("规则已更新，请检查规则后再同步")
                 }
                 recoverInterruptedTrashOperationsLocked()
@@ -3404,7 +3414,11 @@ class SyncRepository(
                             log.targetId == rule.targetId && log.accountId == rule.accountId) { "失败记录与当前规则不匹配" }
                         FailedPhotoUploads(rule, logDao.failedUploads(id), log.createdAt)
                     }
-                    buildExecutionPlan(rules, conflictPolicies, runAt, reviewedAlbums, retryPhotos, snapshotGuards)
+                    val prepared = manual?.preparedUploads
+                    if (prepared != null && expectedPlanFingerprint != null && prepared.canReuseUploads(rules)) {
+                        check(inputRules == rules) { "目标路径已变化，请重新扫描" }
+                        prepared
+                    } else buildExecutionPlan(rules, conflictPolicies, runAt, reviewedAlbums, retryPhotos, snapshotGuards)
                 } catch (error: Throwable) {
                     if (error is CancellationException) throw error
                     if (cancelRequested.get()) return@withContext cancelled()
@@ -3425,9 +3439,10 @@ class SyncRepository(
                     it.id == manual.moveRuleId && plan.matchesPhotoMove(it)
                 } == true
                 if (manual?.failedUploadLogId != null && !explicitMove) return@withContext stop("无法确认上次失败的照片，原图已保留")
-                if (manual != null && !explicitMove && plan.needsDecision()) {
+                if (manual != null && manual.confirmed == null && !explicitMove && plan.needsDecision()) {
                     val preview = SyncPreviewBuilder.fromPlan(rules, plan, safety, conflictPolicies)
-                    return@withContext ManualState.Review(manual, preview)
+                    val uploads = plan.takeIf { rules == inputRules && it.canReuseUploads(rules) }
+                    return@withContext ManualState.Review(manual.copy(preparedUploads = uploads), preview)
                 }
                 ManualState.Finished(executePlan(rules, conflictPolicies, deletionApproval, plan, safety, explicitMove, snapshotGuards))
             }

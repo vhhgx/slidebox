@@ -58,9 +58,24 @@ internal val SyncPreview.requiresReview: Boolean
         }
 
 
-/** Normal copies, non-destructive conflict policies and no-op runs have no decision to show. */
-internal fun SyncExecutionPlan.needsDecision(): Boolean = operations.any {
-    it.destinationSize != null || it.replacedAlbumKey != null ||
-        it.type == SyncOperationType.TRASH_LOCAL || it.type == SyncOperationType.TRASH_REMOTE ||
-        it.riskType == SyncRiskType.SOURCE_TRASH || it.riskType == SyncRiskType.CONFLICT
+/** Moving originals is explicit and always requires a reviewed manual run. */
+internal fun SyncRule.forManualSync(): SyncRule = if (!movesPhotos) this else copy(
+    options = options.copy(frequency = RuleFrequency.MANUAL, instant = false, batch = false)
+)
+
+/** Manual runs stop once after the scan. Snapshot bookkeeping alone needs no prompt. */
+internal fun SyncExecutionPlan.needsDecision(): Boolean = oneWayConflicts.isNotEmpty() || operations.any {
+    it.type != SyncOperationType.WRITE_SNAPSHOT
 }
+
+// Only new uploads can reuse the scan. Source identity and the destination are checked
+// again per file by syncOneWayCopies and stagedUpload before anything is committed.
+internal fun SyncExecutionPlan.canReuseUploads(rules: List<SyncRule>): Boolean =
+    errors.isEmpty() && oneWayConflicts.isEmpty() && summary.uploads > 0 &&
+        rules.all { it.mode == SyncMode.PHONE_TO_REMOTE_BACKUP && !it.options.aiOnly } &&
+        operations.all { op ->
+            op.type == SyncOperationType.WRITE_SNAPSHOT ||
+                (op.type == SyncOperationType.UPLOAD_LOCAL_TO_REMOTE && op.riskType == SyncRiskType.COPY &&
+                    op.destinationSize == null && op.destinationModifiedAt == null &&
+                    op.conflictPath == null && op.replacedAlbumKey == null && op.sourceModifiedAt != null)
+        }

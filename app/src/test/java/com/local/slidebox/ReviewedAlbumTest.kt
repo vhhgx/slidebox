@@ -20,6 +20,26 @@ class ReviewedAlbumTest {
     private val plan = SyncExecutionPlan(operations = listOf(copy, trash),
         reviewedAlbums = mapOf(rule.id to batch), protectedItemCountsByRule = mapOf(rule.id to 2))
 
+    @Test fun manualMoveStaysExplicitAndBackupNeverAllowsRemoval() {
+        val movement = rule.forManualSync()
+        assertEquals(SyncMode.PHONE_TO_REMOTE_MOVE, movement.mode)
+        assertFalse(movement.options.batch)
+        val backup = movement.copy(mode = SyncMode.PHONE_TO_REMOTE_BACKUP).forManualSync()
+        assertEquals(SyncMode.PHONE_TO_REMOTE_BACKUP, backup.mode)
+        assertEquals(RuleFrequency.MANUAL, backup.options.frequency)
+        assertFalse(backup.options.instant)
+        assertFalse(backup.options.batch)
+        assertEquals(SyncMode.PHONE_TO_REMOTE_MOVE, rule.mode)
+        val regular = plan.copy(operations = listOf(copy))
+        assertTrue(regular.needsDecision())
+        assertTrue(regular.canReuseUploads(listOf(backup)))
+        assertFalse(plan.canReuseUploads(listOf(backup)))
+        assertFalse(regular.canReuseUploads(listOf(rule)))
+        assertFalse(regular.copy(operations = listOf(copy.copy(destinationSize = 10))).canReuseUploads(listOf(backup)))
+        assertFalse(regular.copy(operations = listOf(copy.copy(type = SyncOperationType.WRITE_SNAPSHOT,
+            riskType = SyncRiskType.SNAPSHOT))).needsDecision())
+    }
+
     @Test fun onlyUnrelatedAdditionsCanBeSetAside() {
         assertTrue(batch.matches(mapOf("b.png" to 42L, "c.png" to 43L, "a.png" to 41L)))
         assertFalse(batch.matches(mapOf("b.png" to 42L)))

@@ -18,10 +18,11 @@ internal data class ManualRequest(
     val confirmed: SyncPreview? = null,
     val approval: SyncDeletionApproval? = null,
     val retry: SyncRetryPlan? = null,
-    // Set only by a user tap on the explicit upload-and-recycle or failed-photo retry button.
+    // Legacy explicit move requests are separate from the backup-only album UI.
     val moveRuleId: String? = null,
     val failedUploadLogId: String? = null,
-    val id: String = UUID.randomUUID().toString()
+    val id: String = UUID.randomUUID().toString(),
+    val preparedUploads: SyncExecutionPlan? = null
 )
 
 internal sealed interface ManualState {
@@ -51,7 +52,12 @@ internal class ManualSync(private val app: PhotoSorterApp, val repository: SyncR
             return
         }
         app.activeTransfer = this
-        request = next
+        val review = current.value as? ManualState.Review
+        request = if (review != null && review.preview === next.confirmed &&
+            review.request.rules == next.rules && review.request.runAt == next.runAt &&
+            review.request.policies == next.policies) {
+            next.copy(preparedUploads = review.request.preparedUploads)
+        } else next
         cancelled = false
         notice = when {
             next.rules.any { it.options.notify == RuleNotice.ALWAYS } -> RuleNotice.ALWAYS
@@ -102,12 +108,6 @@ internal class ManualSync(private val app: PhotoSorterApp, val repository: SyncR
             if (cancelled) return failed("同步已取消")
             val outcome = when {
                 task.retry != null -> ManualState.Finished(repository.executeRetryPlan(task.retry))
-                task.confirmed != null -> {
-                    val plan = task.confirmed
-                    check(!plan.hasBlockingErrors() && plan.deletionGuard.isApprovedBy(task.approval))
-                    ManualState.Finished(repository.executeSelection(task.rules, task.policies, task.approval,
-                        plan.planFingerprint, task.runAt, plan.reviewedAlbums))
-                }
                 else -> repository.runManual(task)
             }
             currentCoroutineContext().ensureActive()

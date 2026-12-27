@@ -548,7 +548,7 @@ class BackupFlowTest {
         assertTrue(remote.files.isEmpty())
     }
 
-    @Test fun manualMoveCannotSilentlyOverwriteAndARegularCopyNeverNeedsReview() = runBlocking {
+    @Test fun manualMoveCannotSilentlyOverwriteAndARegularCopyWaitsForConfirmation() = runBlocking {
         Assume.assumeTrue(Build.VERSION.SDK_INT >= 30)
         val target = rule.copy(mode = SyncMode.PHONE_TO_REMOTE_MOVE, conflictPolicy = SyncConflictPolicy.PREFER_LOCAL)
         db.syncRuleDao().upsert(target.toEntity())
@@ -562,7 +562,10 @@ class BackupFlowTest {
         remote.files.clear()
         remote.batches.clear()
         db.syncRuleDao().upsert(rule.toEntity())
-        val copied = repo.runManual(ManualRequest(listOf(rule), 101L)) as ManualState.Finished
+        val review = repo.runManual(ManualRequest(listOf(rule), 101L)) as ManualState.Review
+        assertTrue(remote.files.isEmpty())
+        assertTrue(repo.logs.first().isEmpty())
+        val copied = repo.runManual(review.request.copy(confirmed = review.preview)) as ManualState.Finished
         assertEquals(1, copied.result.summary.uploads)
         assertEquals(0, copied.result.summary.localTrash)
         assertNull(copied.result.pendingTrashIntent)
