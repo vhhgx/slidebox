@@ -73,7 +73,7 @@ fun AppNavGraph(
     val navController = rememberNavController()
     var picked by remember { mutableStateOf(emptyList<com.local.slidebox.data.model.PhotoItem>()) }
     var pendingPhotos by remember { mutableStateOf(emptyList<com.local.slidebox.data.model.PhotoItem>()) }
-    val selectedTab = rememberSaveable { mutableStateOf(LinearBottomNavTab.HOME) }
+    val selectedTab = rememberSaveable { mutableStateOf(LinearBottomNavTab.ALBUMS) }
     var shortcutAlbum by remember { mutableStateOf<AlbumItem?>(null) }
     val app = LocalAppContainer.current
     val albumChanges by app.mediaRepository.albumChanges.collectAsState()
@@ -140,60 +140,13 @@ fun AppNavGraph(
             val albumsActive = tab == LinearBottomNavTab.ALBUMS
             val syncActive = tab == LinearBottomNavTab.SYNC
             val settingsActive = tab == LinearBottomNavTab.SETTINGS
+            val savedTabs = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
             var subpage by remember(tab) { mutableStateOf(false) }
-            var albumsReady by remember { mutableStateOf(false) }
-            var syncReady by remember { mutableStateOf(false) }
-            var settingsReady by remember { mutableStateOf(false) }
-
-            BackHandler(enabled = tab != LinearBottomNavTab.HOME) {
-                selectedTab.value = LinearBottomNavTab.HOME
-            }
-            val homeList = rememberLazyListState()
-            LaunchedEffect(tab, hasPermission) {
-                when (tab) {
-                    LinearBottomNavTab.HOME -> {
-                        // Stagger first composition. Scrolling or changing pages cancels outstanding work.
-                        snapshotFlow { homeList.isScrollInProgress }.collectLatest { scrolling ->
-                            if (scrolling) return@collectLatest
-                            if (hasPermission && !albumsReady) {
-                                delay(700)
-                                albumsReady = true
-                            }
-                            if (!syncReady) {
-                                delay(600)
-                                syncReady = true
-                            }
-                            if (!settingsReady) {
-                                delay(600)
-                                settingsReady = true
-                            }
-                        }
-                    }
-                    LinearBottomNavTab.ALBUMS -> albumsReady = true
-                    LinearBottomNavTab.SYNC -> syncReady = true
-                    LinearBottomNavTab.SETTINGS -> settingsReady = true
-                }
-            }
+            BackHandler(enabled = !albumsActive) { selectedTab.value = LinearBottomNavTab.ALBUMS }
             // Only detail screens use the back stack. Keep the same tab bar attached during a tap.
             Column(Modifier.fillMaxSize().linearGridBackground()) {
                 Box(Modifier.weight(1f).consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))) {
-                    TabLayer(tab == LinearBottomNavTab.HOME) {
-                        val vm: HomeViewModel = viewModel(
-                            factory = HomeViewModelFactory(app.mediaRepository, app.albumRepository)
-                        )
-                        val state by vm.uiState.collectAsState()
-                        LaunchedEffect(hasPermission, albumChanges) { vm.refresh(hasPermission) }
-                        HomeScreen(
-                            state = state,
-                            listState = homeList,
-                            hasPartialPhotoAccess = photoReadAccess == PhotoReadAccess.PARTIAL,
-                            onRefresh = app.mediaRepository::invalidateAlbums,
-                            onRequestPermission = { requestPermission { granted -> vm.refresh(granted) } },
-                            onOpenSettings = openSettings,
-                            onOpenSort = { source, albumId -> navController.navigate(sortRoute(source, albumId)) },
-                        )
-                    }
-                    if (albumsReady || albumsActive) TabLayer(albumsActive) {
+                    if (albumsActive) savedTabs.SaveableStateProvider("albums") {
                         val vm: AlbumViewModel = viewModel(factory = AlbumViewModelFactory(app.mediaRepository, app.albumRepository))
                         val state by vm.uiState.collectAsState()
                         LaunchedEffect(photoReadAccess, albumChanges) { vm.refresh(hasPermission) }
@@ -210,20 +163,24 @@ fun AppNavGraph(
                                 shortcutAlbum = album
                                 selectedTab.value = LinearBottomNavTab.SYNC
                             },
+                            onCollection = { source, title ->
+                                navController.navigate("viewer/@${source.name}?title=${Uri.encode(title)}")
+                            },
+                            onCreate = vm::create,
                             onToggleResident = vm::toggleResident,
                             onTogglePin = vm::togglePin,
                             onSort = { navController.navigate(sortRoute(PhotoSourceType.ALBUM, it.id)) }
                         )
                     }
-                    if (syncReady || settingsReady || syncActive || settingsActive) {
+                    if (syncActive || settingsActive) {
                         val vm: SyncSettingsViewModel = viewModel(
                             factory = SyncSettingsViewModelFactory(app.syncRepository, app.mediaRepository, app.albumRepository)
                         )
                         LaunchedEffect(photoReadAccess, albumChanges) { vm.refreshAlbums(hasPermission) }
-                        if (syncReady || syncActive) TabLayer(syncActive) {
+                        if (syncActive) savedTabs.SaveableStateProvider("sync") {
                             SyncPage(vm, active = syncActive, onSubpage = { subpage = it })
                         }
-                        if (settingsReady || settingsActive) TabLayer(settingsActive) {
+                        if (settingsActive) savedTabs.SaveableStateProvider("settings") {
                             SyncPage(vm, active = settingsActive, settingsPage = true, onSubpage = { subpage = it })
                         }
                     }
@@ -316,16 +273,3 @@ private object Routes {
 
 private fun sortRoute(sourceType: PhotoSourceType, albumId: String?): String =
     "sort/${sourceType.name}?albumId=${Uri.encode(albumId.orEmpty())}"
-
-// Moving the inactive layer outside the viewport retains the display list and scroll state.
-// Remove its accessibility subtree so screen readers only expose the visible tab.
-@Composable
-private fun TabLayer(visible: Boolean, content: @Composable () -> Unit) {
-    val semantics = if (visible) Modifier else Modifier.clearAndSetSemantics { }
-    Box(
-        Modifier.fillMaxSize().then(semantics).graphicsLayer {
-            translationX = if (visible) 0f else size.width + 1f
-            clip = true
-        }
-    ) { content() }
-}

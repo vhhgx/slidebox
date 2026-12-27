@@ -22,20 +22,22 @@ class TabNavigationTest {
     private fun select(label: String) {
         compose.onNode(tab and hasText(label)).performClick()
         compose.onNode(tab and hasText(label)).assertIsSelected()
-        compose.onAllNodes(tab).assertCountEquals(4)
+        compose.onAllNodes(tab).assertCountEquals(3)
     }
 
     @Test
     fun switchingAcrossAllTabsKeepsAlbumModeAndOnlyOneVisibleNavigationBar() {
         select("相册")
-        compose.onNodeWithContentDescription("切换网格视图").performClick()
+        compose.onNodeWithText("本地图库").assertDoesNotExist()
+        compose.onNodeWithContentDescription("筛选相册").performClick()
+        compose.onNodeWithText("配置同步").assertIsDisplayed()
+        compose.onNodeWithText("全部相册 · ", substring = true).performClick()
+        compose.onNodeWithContentDescription("切换列表视图").performClick()
         select("同步")
-        compose.onNodeWithContentDescription("切换列表视图").assertDoesNotExist()
+        compose.onNodeWithContentDescription("切换网格视图").assertDoesNotExist()
         select("设置")
         compose.onNodeWithText("照片权限").assertIsDisplayed()
-        select("整理")
-        compose.onNodeWithText("照片权限").assertDoesNotExist()
         select("相册")
-        compose.onNodeWithContentDescription("切换列表视图").assertIsDisplayed()
+        compose.onNodeWithContentDescription("切换网格视图").assertIsDisplayed()
     }
 }

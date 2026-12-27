@@ -56,6 +56,8 @@ class AlbumViewModel(
         }
     }
 
+    fun create(name: String) = change { albumRepository.createAlbum(name).getOrThrow() }
+
     fun toggleResident(album: AlbumItem) = change { albumRepository.setResident(album.relativePath, !album.resident) }
     fun togglePin(album: AlbumItem) = change { albumRepository.setPinned(album.relativePath, !album.pinned) }
 

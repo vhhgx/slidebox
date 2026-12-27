@@ -88,7 +88,7 @@ object LinearColors {
     val DangerBorder = Color(0xFFEF4444).copy(alpha = 0.22f)
 }
 
-enum class LinearBottomNavTab { HOME, ALBUMS, SYNC, SETTINGS }
+enum class LinearBottomNavTab { ALBUMS, SYNC, SETTINGS }
 
 fun Modifier.linearGridBackground(): Modifier = this
     .background(LinearColors.Background)
@@ -225,7 +225,6 @@ fun LinearBottomNavBar(
         LinearBottomNavTab.entries.forEach { tab ->
             val selected = selectedTab == tab
             val (title, icon) = when (tab) {
-                LinearBottomNavTab.HOME -> "整理" to if (selected) SlideIcons.HomeOn else SlideIcons.Home
                 LinearBottomNavTab.ALBUMS -> "相册" to if (selected) SlideIcons.AlbumsOn else SlideIcons.Albums
                 LinearBottomNavTab.SYNC -> "同步" to SlideIcons.Sync
                 LinearBottomNavTab.SETTINGS -> "设置" to if (selected) SlideIcons.SettingsOn else SlideIcons.Settings

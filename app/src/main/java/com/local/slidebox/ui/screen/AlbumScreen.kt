@@ -2,13 +2,13 @@
 
 package com.local.slidebox.ui.screen
 
+import com.local.slidebox.data.model.PhotoSourceType
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -18,12 +18,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -36,7 +34,17 @@ import com.local.slidebox.ui.component.LinearColors as Ink
 import com.local.slidebox.viewmodel.AlbumSyncBadgeInfo
 import com.local.slidebox.viewmodel.AlbumUiState
 
-private enum class Filter { ALL, SYNC, UNSET, RESIDENT }
+private enum class Filter(val title: String) {
+    ALL("全部相册"), SYNC("已配置同步"), UNSET("未配置同步"), RESIDENT("常驻相册")
+}
+
+// Bound the number of live covers and text layouts, even when the user has hundreds of albums.
+internal const val MAX_EAGER_ALBUMS = 30
+
+internal fun albumColumns(widthDp: Float, fontScale: Float): Int {
+    val minCell = maxOf(92f, 72f * fontScale)
+    return ((widthDp + 16f) / (minCell + 16f)).toInt().coerceIn(2, 3)
+}
 
 @Composable
 fun AlbumScreen(
@@ -47,17 +55,20 @@ fun AlbumScreen(
     onRefresh: () -> Unit,
     onOpenAlbum: (AlbumItem) -> Unit,
     onOpenSync: (AlbumItem?) -> Unit,
+    onCollection: (PhotoSourceType, String) -> Unit,
+    onCreate: (String) -> Unit,
     onToggleResident: (AlbumItem) -> Unit,
     onTogglePin: (AlbumItem) -> Unit,
     onSort: (AlbumItem) -> Unit
 ) {
-    var grid by rememberSaveable { mutableStateOf(false) }
+    var creating by rememberSaveable { mutableStateOf(false) }
+    if (creating) CreateAlbumDialog(state.albums, { creating = false }, onCreate)
+    var grid by rememberSaveable { mutableStateOf(true) }
     var search by rememberSaveable { mutableStateOf(false) }
     var keyword by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf(Filter.ALL) }
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
-    val listState = rememberLazyListState()
-    val gridState = rememberLazyGridState()
+    var filtering by rememberSaveable { mutableStateOf(false) }
     val labels = remember(state.albums) { state.albums.duplicateAlbumLabels() }
     val visible = remember(state.albums, state.albumSyncInfo, keyword, selected) {
         val term = keyword.trim()
@@ -78,7 +89,6 @@ fun AlbumScreen(
     fun closeSearch() {
         search = false
         keyword = ""
-        if (selected == Filter.RESIDENT) selected = Filter.ALL
     }
     fun open(album: AlbumItem) {
         if (album.photoCount == 0) editingId = album.id else onOpenAlbum(album)
@@ -89,32 +99,49 @@ fun AlbumScreen(
             onPin = { onTogglePin(editing) }, onResident = { onToggleResident(editing) },
             onSync = { editingId = null; onOpenSync(editing) }, onSort = { editingId = null; onSort(editing) })
     }
+    if (filtering) {
+        SlideSheet("筛选相册", { filtering = false }) {
+            SlideGroup {
+                Filter.entries.forEach { filter ->
+                    val count = when (filter) {
+                        Filter.ALL -> state.albums.size
+                        Filter.SYNC -> syncCount
+                        Filter.UNSET -> state.albums.size - syncCount
+                        Filter.RESIDENT -> state.albums.count { it.resident }
+                    }
+                    SlideRow("${filter.title} · $count", checked = selected == filter) {
+                        selected = filter
+                        filtering = false
+                    }
+                }
+            }
+            SlideRow("配置同步", icon = SlideIcons.Sync) { filtering = false; onOpenSync(null) }
+        }
+    }
     Column(Modifier.fillMaxSize()) {
-        SlideHeader("本地图库", "相册", formatCount(state.albums.size)) {
+        Row(Modifier.fillMaxWidth().statusBarsPadding().padding(22.dp, 10.dp, 22.dp, 12.dp),
+            Arrangement.spacedBy(9.dp), Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).heightIn(min = 44.dp)
+                .clickable(role = Role.Button, onClickLabel = "筛选相册") { filtering = true },
+                Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+                SlideText(if (selected == Filter.ALL) "相册" else selected.title,
+                    if (selected == Filter.ALL) 22 else 16, 700, modifier = Modifier.weight(1f, false))
+                SlideText(formatCount(visible.size), 12, 500, Ink.TextMuted)
+                Icon(SlideIcons.Chevron, "筛选相册", Modifier.size(16.dp).rotate(90f), Ink.TextMuted)
+            }
             SlideAction(if (search) SlideIcons.X else SlideIcons.Search, if (search) "关闭搜索" else "搜索相册") {
                 if (search) closeSearch() else search = true
             }
             SlideAction(if (grid) SlideIcons.List else SlideIcons.Grid, if (grid) "切换列表视图" else "切换网格视图") {
                 grid = !grid
             }
+            if (hasPermission) SlideAction(SlideIcons.Plus, "新建相册", true) { creating = true }
         }
-        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp)) {
             if (search) {
                 val focus = remember { FocusRequester() }
-                SlideField(keyword, "搜索相册名称或目录", Modifier.padding(top = 6.dp).focusRequester(focus)) { keyword = it }
+                SlideField(keyword, "搜索相册名称或目录", Modifier.padding(bottom = 10.dp).focusRequester(focus)) { keyword = it }
                 LaunchedEffect(active) { if (active) focus.requestFocus() }
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp),
-                Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-                val compact = search || LocalConfiguration.current.screenWidthDp < 70 + 230 * LocalDensity.current.fontScale
-                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp)) {
-                    SlidePill("全部", selected == Filter.ALL, compact) { selected = Filter.ALL }
-                    if (search) SlidePill("常驻", selected == Filter.RESIDENT, compact) { selected = Filter.RESIDENT }
-                    SlidePill("已同步 · $syncCount", selected == Filter.SYNC, compact) { selected = Filter.SYNC }
-                    SlidePill("未配置", selected == Filter.UNSET, compact) { selected = Filter.UNSET }
-                }
-                SlideText("配置同步 ›", 12, 600, Ink.AccentText,
-                    Modifier.clickable(role = Role.Button) { onOpenSync(null) }.padding(end = 2.dp, top = 6.dp, bottom = 6.dp))
             }
             state.error?.let {
                 SlideNotice(it, danger = true)
@@ -127,32 +154,85 @@ fun AlbumScreen(
                 CircularProgressIndicator(color = Ink.Accent)
             }
             visible.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
-                SlideText(if (keyword.isNotBlank() || selected != Filter.ALL) "没有匹配的相册" else "暂无相册", color = Ink.TextMuted)
+                if (selected != Filter.ALL) TextLink("没有匹配的相册 · 查看全部") { selected = Filter.ALL }
+                else SlideText(if (keyword.isNotBlank()) "没有匹配的相册" else "暂无相册", color = Ink.TextMuted)
             }
-            grid -> LazyVerticalGrid(
-                columns = GridCells.Fixed(6), state = gridState, modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(18.dp, 0.dp, 18.dp, 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                itemsIndexed(visible, key = { _, album -> album.id },
-                    contentType = { i, _ -> i < 2 }, span = { i, _ -> GridItemSpan(if (i < 2) 3 else 2) }
-                ) { index, album ->
-                    val badge = state.albumSyncInfo[album.relativePath.albumKey()]
-                    val tap = Modifier.combinedClickable(onClickLabel = "打开相册", onLongClickLabel = "相册选项",
-                        onLongClick = { editingId = album.id }, onClick = { open(album) })
-                    val label = labels[album.id] ?: album.name
-                    if (index < 2) FeaturedAlbum(album, label, badge, tap) { onOpenSync(album) }
-                    else GridAlbum(album, label, tap)
+            else -> key(selected, keyword, search) {
+                AlbumRows(visible, labels, state.albumSyncInfo, grid, ::open, { editingId = it.id }, onOpenSync,
+                    shortcuts = if (search || !hasPermission || selected != Filter.ALL) null else ({
+                        AlbumShortcuts(state.albums, onCollection, ::open)
+                    }))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumRows(
+    albums: List<AlbumItem>, labels: Map<String, String>, badges: Map<String, AlbumSyncBadgeInfo>,
+    grid: Boolean, open: (AlbumItem) -> Unit, hold: (AlbumItem) -> Unit, sync: (AlbumItem) -> Unit,
+    shortcuts: (@Composable () -> Unit)?
+) {
+    val gridScroll = rememberScrollState()
+    val listScroll = rememberScrollState()
+    val lazyGrid = rememberLazyListState()
+    val lazyList = rememberLazyListState()
+    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 22.dp)) {
+        val density = LocalDensity.current
+        val contentWidth = maxWidth
+        val columns = if (grid) albumColumns(contentWidth.value, density.fontScale) else 1
+        val coverWidth = if (grid) (contentWidth - 16.dp * (columns - 1)) / columns else 54.dp
+        val pixels = with(density) { coverWidth.roundToPx() }.coerceIn(96, 480)
+        val rows = remember(albums, columns) { albums.chunked(columns) }
+        val rowContent: @Composable (List<AlbumItem>) -> Unit = { row ->
+            Row(Modifier.fillMaxWidth().padding(bottom = if (grid) 24.dp else 3.dp),
+                Arrangement.spacedBy(16.dp)) {
+                for (album in row) key(album.id) {
+                    val badge = badges[album.relativePath.albumKey()]
+                    if (grid) {
+                        GridAlbum(album, labels[album.id] ?: album.name, badge, pixels,
+                            Modifier.weight(1f).combinedClickable(onClickLabel = "打开相册", onLongClickLabel = "相册选项",
+                                onLongClick = { hold(album) }, onClick = { open(album) })) { sync(album) }
+                    } else {
+                        GalleryRow(album, badge, album != albums.last(), pixels,
+                            onClick = { open(album) }, onHold = { hold(album) }, onSync = { sync(album) })
+                    }
                 }
+                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
-            else -> LazyColumn(
-                Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(18.dp, 0.dp, 18.dp, 8.dp)
-            ) {
-                itemsIndexed(visible, key = { _, a -> a.id }, contentType = { _, _ -> "album" }) { index, album ->
-                    GalleryRow(album, state.albumSyncInfo[album.relativePath.albumKey()], index < visible.lastIndex,
-                        onClick = { open(album) }, onHold = { editingId = album.id }, onSync = { onOpenSync(album) })
-                }
+        }
+        if (albums.size <= MAX_EAGER_ALBUMS) {
+            Column(Modifier.fillMaxSize().verticalScroll(if (grid) gridScroll else listScroll)) {
+                shortcuts?.invoke()
+                rows.forEach { rowContent(it) }
             }
+        } else {
+            LazyColumn(Modifier.fillMaxSize(), state = if (grid) lazyGrid else lazyList) {
+                if (shortcuts != null) item(key = "shortcuts", contentType = "shortcuts") { shortcuts() }
+                itemsIndexed(rows, key = { _, row -> "row:${row.first().id}" },
+                    contentType = { _, _ -> columns }) { _, row -> rowContent(row) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumShortcuts(
+    albums: List<AlbumItem>, onCollection: (PhotoSourceType, String) -> Unit, open: (AlbumItem) -> Unit
+) {
+    val camera = remember(albums) { albums.firstOrNull { it.relativePath.equals("DCIM/Camera/", true) } }
+    val shots = remember(albums) { albums.firstOrNull {
+        com.local.slidebox.data.screenshots.ScreenshotPolicy.isScreenshotFolder(it.relativePath)
+    } }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 20.dp)) {
+        val count = 3 + listOfNotNull(camera, shots).size
+        val width = maxOf(maxWidth / count, (55f * LocalDensity.current.fontScale).dp)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            AlbumShortcut("全部照片", SlideIcons.Grid, Modifier.width(width)) { onCollection(PhotoSourceType.ALL, "全部照片") }
+            AlbumShortcut("待整理", SlideIcons.Albums, Modifier.width(width)) { onCollection(PhotoSourceType.UNCATEGORIZED, "待整理") }
+            AlbumShortcut("最近添加", SlideIcons.Time, Modifier.width(width)) { onCollection(PhotoSourceType.RECENT, "最近添加") }
+            camera?.let { AlbumShortcut("相机", SlideIcons.Camera, Modifier.width(width)) { open(it) } }
+            shots?.let { AlbumShortcut("截图", SlideIcons.Image, Modifier.width(width)) { open(it) } }
         }
     }
 }
@@ -188,12 +268,12 @@ private fun AlbumActions(
 
 @Composable
 private fun GalleryRow(
-    album: AlbumItem, badge: AlbumSyncBadgeInfo?, divider: Boolean,
+    album: AlbumItem, badge: AlbumSyncBadgeInfo?, divider: Boolean, pixels: Int,
     onClick: () -> Unit, onHold: () -> Unit, onSync: () -> Unit
 ) {
     Box(Modifier.fillMaxWidth().combinedClickable(onLongClickLabel = "相册选项", onLongClick = onHold, onClick = onClick)) {
         Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), Arrangement.spacedBy(13.dp), Alignment.CenterVertically) {
-            AlbumThumbnail(album, Modifier.size(54.dp), 13.dp, 3.dp)
+            AlbumThumbnail(album, Modifier.size(54.dp), 13.dp, pixels = pixels)
             Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
                 SlideText(album.name, 14.5, 600)
                 val path = album.relativePath.trimEnd('/').substringBeforeLast('/', "")
@@ -227,27 +307,28 @@ private fun StatusBadge(info: AlbumSyncBadgeInfo?, featured: Boolean, onSync: ()
 }
 
 @Composable
-private fun FeaturedAlbum(album: AlbumItem, label: String, info: AlbumSyncBadgeInfo?, modifier: Modifier, onSync: () -> Unit) {
-    val mask = remember { Brush.verticalGradient(listOf(Color(0x0F000000), Color(0x85000000))) }
-    val shape = RoundedCornerShape(16.dp)
-    Box(Modifier.fillMaxWidth().height(118.dp).shadow(5.dp, shape,
-        ambientColor = Color(0x68171717), spotColor = Color(0x87171717)).then(modifier)) {
-        AlbumThumbnail(album, Modifier.fillMaxSize(), 16.dp)
-        Box(Modifier.fillMaxSize().background(mask).padding(12.dp, 11.dp)) {
-            Box(Modifier.align(Alignment.TopEnd)) { StatusBadge(info, true, onSync) }
-            Column(Modifier.align(Alignment.BottomStart), Arrangement.spacedBy(2.dp)) {
-                SlideText(label, 14, 650, Color.White, height = 16.8)
-                SlideText("${formatCount(album.photoCount)} 张", 11, color = Color(0xDBFFFFFF))
+private fun GridAlbum(
+    album: AlbumItem, label: String, badge: AlbumSyncBadgeInfo?, pixels: Int,
+    modifier: Modifier, onSync: () -> Unit
+) {
+    Column(modifier) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+            AlbumThumbnail(album, Modifier.fillMaxSize(), 13.dp, pixels = pixels)
+            if (badge != null) Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) {
+                StatusBadge(badge, true, onSync)
             }
         }
+        SlideText(label, 12.5, 600, modifier = Modifier.padding(top = 8.dp))
+        SlideText("${formatCount(album.photoCount)} 张", 11, color = Ink.TextMuted, modifier = Modifier.padding(top = 2.dp))
     }
 }
 
 @Composable
-private fun GridAlbum(album: AlbumItem, label: String, modifier: Modifier) {
-    Column(Modifier.fillMaxWidth().then(modifier)) {
-        AlbumThumbnail(album, Modifier.fillMaxWidth().aspectRatio(1f), 13.dp, 3.dp)
-        SlideText(label, 12.5, 600, modifier = Modifier.padding(top = 6.dp))
-        SlideText("${formatCount(album.photoCount)} 张", 11, color = Ink.TextPlaceholder, modifier = Modifier.padding(top = 1.dp))
+private fun AlbumShortcut(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector,
+                          modifier: Modifier, open: () -> Unit) {
+    Column(modifier.clickable(onClick = open).padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(icon, null, Modifier.size(22.dp), Ink.AccentText)
+        SlideText(title, 12, 550, modifier = Modifier.padding(top = 6.dp))
     }
 }

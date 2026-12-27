@@ -7,6 +7,7 @@ import com.local.slidebox.data.sync.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import com.local.slidebox.ui.screen.albumColumns
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
@@ -22,6 +23,13 @@ class AlbumLibraryTest {
         path, "server", "album:$path", SyncTargetType.ALBUM, "旅行", path, path, null, "inbox",
         direction, enabled = true, lastSyncAt = null
     )
+
+    @Test fun gridReservesRoomForLargeFontsAndNarrowScreens() {
+        assertEquals(3, albumColumns(476f, 1.22f))
+        assertEquals(3, albumColumns(336f, 1.22f))
+        assertEquals(2, albumColumns(336f, 1.52f))
+        assertEquals(2, albumColumns(276f, 1f))
+    }
 
     @Test fun moveRuleSurvivesEmptyAndFoldsBackIntoRealAlbum() {
         val path = "Pictures/家人/旅行/"
