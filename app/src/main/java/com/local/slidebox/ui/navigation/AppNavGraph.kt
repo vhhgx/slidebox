@@ -81,16 +81,16 @@ fun AppNavGraph(
 
     var screenshotDraft by remember { mutableStateOf<ScreenshotDraft?>(null) }
     var screenshotOpen by rememberSaveable { mutableStateOf(false) }
-    fun openScreenshotSheet() {
+    fun openArchive(ai: Boolean = false) {
         selectedTab.value = LinearBottomNavTab.SETTINGS
-        screenshotDraft = ScreenshotDraft(ScreenshotStore(app).current())
+        screenshotDraft = ScreenshotDraft(ScreenshotStore(app).current(), ai)
         screenshotOpen = true
     }
     LaunchedEffect(screenshotRequestId) {
         if (screenshotRequestId > 0) {
             selectedTab.value = LinearBottomNavTab.SETTINGS
             navController.popBackStack(Routes.HOME, inclusive = false)
-            openScreenshotSheet()
+            openArchive()
         }
     }
     LaunchedEffect(syncSettingsRequestId) {
@@ -116,7 +116,7 @@ fun AppNavGraph(
             vm = vm, state = state, active = active, settingsPage = settingsPage, accountsOnly = accountsOnly,
             photoReadAccess = photoReadAccess, onSubpage = onSubpage,
             onScopedStorageRequest = launchScopedStorageRequest,
-            onOpenScreenshots = ::openScreenshotSheet,
+            onOpenScreenshots = { openArchive() }, onOpenAi = { openArchive(true) },
             onRequestPermission = { requestPermission { } },
             onOpenSettings = openSettings,
             onBack = { navController.popBackStack() },
@@ -141,6 +141,13 @@ fun AppNavGraph(
             val syncActive = tab == LinearBottomNavTab.SYNC
             val settingsActive = tab == LinearBottomNavTab.SETTINGS
             val savedTabs = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+            if (settingsActive && screenshotOpen) {
+                val draft = screenshotDraft ?: remember { ScreenshotDraft(ScreenshotStore(app).current()) }
+                ScreenshotScreen(draft, hasPermission, { requestPermission { } }, openSettings,
+                    back = { screenshotOpen = false; screenshotDraft = null },
+                    openAccounts = { screenshotDraft = draft; navController.navigate(Routes.ACCOUNTS) })
+                return@composable
+            }
             var subpage by remember(tab) { mutableStateOf(false) }
             BackHandler(enabled = !albumsActive) { selectedTab.value = LinearBottomNavTab.ALBUMS }
             // Only detail screens use the back stack. Keep the same tab bar attached during a tap.
@@ -187,12 +194,7 @@ fun AppNavGraph(
                 }
                 if (subpage) androidx.compose.foundation.layout.Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
                 else LinearBottomNavBar(tab, onSelect = { selectedTab.value = it })
-                if (settingsActive && screenshotOpen) {
-                    val draft = screenshotDraft ?: remember { ScreenshotDraft(ScreenshotStore(app).current()) }
-                    ScreenshotScreen(draft, hasPermission, { requestPermission { } }, openSettings,
-                        back = { screenshotOpen = false; screenshotDraft = null },
-                        openAccounts = { screenshotDraft = draft; navController.navigate(Routes.ACCOUNTS) })
-                }
+
             }
         }
 

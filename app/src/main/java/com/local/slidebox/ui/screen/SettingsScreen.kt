@@ -40,6 +40,7 @@ fun SettingsScreen(
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenScreenshots: () -> Unit,
+    onOpenAi: () -> Unit,
     onGlobal: () -> Unit,
     onChange: (SyncSafetySettings) -> Unit,
     onTrash: () -> Unit
@@ -80,7 +81,12 @@ fun SettingsScreen(
                         else -> onRequestPermission
                     })
                 StatusTile(SlideIcons.Ai, if (aiEnabled) "已开启" else "已关闭", "AI 截图归档",
-                    if (aiEnabled) "自动识别归档 ›" else "点击配置接口 ›", warm = true, onClick = onOpenScreenshots)
+                    if (aiEnabled) "自动识别归档 ›" else "分类规则与记录 ›", warm = true, onClick = onOpenScreenshots)
+            }
+            Row(Modifier.fillMaxWidth().slideSurface(18.dp).clickable(role = Role.Button, onClick = onOpenAi)
+                .padding(17.dp, 15.dp), Arrangement.spacedBy(11.dp), Alignment.CenterVertically) {
+                PreferenceTitle(SlideIcons.Ai, "AI 服务", "接口、模型与全局提示词")
+                Icon(SlideIcons.Chevron, null, Modifier.size(14.dp), Ink.TextMuted)
             }
             Row(Modifier.fillMaxWidth().slideSurface(18.dp).clickable(role = Role.Button, onClick = onGlobal)
                 .padding(17.dp, 15.dp), Arrangement.spacedBy(11.dp), Alignment.CenterVertically) {

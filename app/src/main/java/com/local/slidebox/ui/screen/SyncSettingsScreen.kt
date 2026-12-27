@@ -44,6 +44,7 @@ fun SyncSettingsScreen(
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenScreenshots: () -> Unit,
+    onOpenAi: () -> Unit = {},
     onBack: () -> Unit,
     shortcutAlbum: AlbumItem?,
     onShortcutConsumed: () -> Unit,
@@ -101,7 +102,7 @@ fun SyncSettingsScreen(
             fullPreview -> SyncPreviewScreen(preview, state, work, ::backFromDetails)
             tools -> SyncTools(work, state, vm, active, live, ::home)
             settingsPage -> SettingsScreen(photoReadAccess, state, trashCount, onRequestPermission, onOpenSettings,
-                onOpenScreenshots, { unlockThen { work.push(Panel.GLOBAL) } }, vm::setSyncSafetySettings,
+                onOpenScreenshots, onOpenAi, { unlockThen { work.push(Panel.GLOBAL) } }, vm::setSyncSafetySettings,
                 { unlockThen { work.go(SyncPage.TRASH) } })
             else -> SyncOverview(state, vm, work, live, if (accountsOnly) onBack else null)
         }
