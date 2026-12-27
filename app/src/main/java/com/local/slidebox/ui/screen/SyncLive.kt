@@ -5,26 +5,20 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.local.slidebox.LocalAppContainer
 import com.local.slidebox.data.sync.*
 import com.local.slidebox.ui.component.*
 import com.local.slidebox.ui.component.LinearColors as Ink
-import com.local.slidebox.viewmodel.SyncSettingsUiState
 import com.local.slidebox.viewmodel.SyncSettingsViewModel
 import androidx.compose.animation.core.*
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import java.util.Locale
 
@@ -62,9 +56,70 @@ private val SyncOperation.targetLabel get() = when (type) {
 }
 
 @Composable
-private fun Rate(live: LiveTransfer) {
-    SlideText(if (live.paused) "已暂停" else "${bytesLabel(live.bytesPerSecond)}/s", 10.5, 650, Ink.AccentText,
+private fun transferClock(): Long {
+    val now by produceState(System.nanoTime()) {
+        while (true) {
+            kotlinx.coroutines.delay(500)
+            value = System.nanoTime()
+        }
+    }
+    return now
+}
+
+private fun durationLabel(seconds: Long) = when {
+    seconds >= 3600 -> "${seconds / 3600} 小时 ${seconds / 60 % 60} 分"
+    seconds >= 60 -> "${seconds / 60} 分 ${seconds % 60} 秒"
+    else -> "$seconds 秒"
+}
+
+@Composable
+private fun Rate(live: LiveTransfer, now: Long) {
+    val label = when {
+        live.finishing -> "正在收尾"
+        live.paused -> "已暂停"
+        else -> "${bytesLabel(live.speedAt(now))}/s"
+    }
+    SlideText(label, 11.5, 650, Ink.AccentText,
         Modifier.background(Color(0x1FF97316), CircleShape).padding(7.dp, 2.dp))
+}
+
+@Composable
+private fun TransferRow(live: LiveTransfer, file: SyncOperation, now: Long) {
+    val percent = live.percentOf(file)
+    val down = file.type == SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL
+    val rate = live.fileRates[file.id]?.at(now) ?: 0L
+    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+        if (file.previewUri != null) SyncThumbnail(file.previewUri, file.displayName)
+        else Icon(fileIcon(file.displayName), null, Modifier.size(26.dp), Ink.TextMuted)
+        Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(if (down) SlideIcons.Down else SlideIcons.Up, file.type.displayLabel(), Modifier.size(15.dp), Ink.AccentText)
+                SlideText(file.displayName, 12, 550, modifier = Modifier.weight(1f).padding(start = 4.dp))
+            }
+            if (percent < 100) MonitorTrack(percent)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SlideText("${bytesLabel(live.activeBytes[file.id] ?: 0)} / ${bytesLabel(file.size)}", 11,
+                    color = Ink.TextMuted, modifier = Modifier.weight(1f))
+                val label = when {
+                    live.paused -> "已暂停"
+                    percent == 100 -> "传输完成 · 处理中"
+                    else -> "$percent% · ${bytesLabel(rate)}/s"
+                }
+                SlideText(label, 11, 600, Ink.AccentText)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SyncThumbnail(uri: String, name: String) {
+    var open by remember(uri) { mutableStateOf(false) }
+    val media = remember(uri) { android.net.Uri.parse(uri) }
+    PhotoThumbnail(media, name, Modifier.size(48.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+        .background(Ink.Background).clickable { open = true }, 160)
+    if (open) androidx.compose.ui.window.Dialog(onDismissRequest = { open = false }) {
+        coil.compose.AsyncImage(media, name, Modifier.fillMaxWidth().heightIn(max = 540.dp).clickable { open = false })
+    }
 }
 
 @Composable
@@ -80,62 +135,58 @@ private fun LiveDot(paused: Boolean) {
 }
 
 @Composable
-internal fun LiveCard(live: LiveTransfer, rules: List<SyncRule>, work: SyncWorkspace, vm: SyncSettingsViewModel) {
-    val cur = live.current ?: live.items.lastOrNull() ?: return
-    val rule = rules.firstOrNull { it.id == cur.ruleId }
-    val name = rule?.displayName ?: cur.targetName
-    val finishing = live.finished.size == live.items.size
-    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp).warmSurface(elevation = 3.dp).padding(13.dp,12.dp,13.dp,11.dp)) {
+internal fun LiveCard(live: LiveTransfer, work: SyncWorkspace, vm: SyncSettingsViewModel) {
+    val name = "正在同步"
+    val finishing = live.finishing
+    val now = transferClock()
+    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp).clickable { work.push(Panel.LIVE) }.padding(4.dp, 6.dp)) {
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
             Row(Modifier.weight(1f), Arrangement.spacedBy(7.dp), Alignment.CenterVertically) {
                 LiveDot(live.paused)
                 SlideText(name, 13, 650, modifier = Modifier.weight(1f, false))
-                if (!finishing) Rate(live)
+                Rate(live, now)
             }
             if (!finishing) SlideAction(if (live.paused) SlideIcons.Play else SlideIcons.Pause, if (live.paused) "继续" else "暂停",
                 size = 26.dp, iconSize = 14.dp) { vm.pauseSync(!live.paused) }
             SlideAction(SlideIcons.X, "停止同步", size = 26.dp, iconSize = 14.dp, onClick = vm::cancelSync)
         }
-        Row(Modifier.fillMaxWidth().padding(top = 7.dp, bottom = 5.dp), Arrangement.spacedBy(6.dp)) {
-            SlideText(when {
-                finishing && rule?.mode == SyncMode.PHONE_TO_REMOTE_MOVE && rule.targetType == SyncTargetType.ALBUM ->
-                    "正在检查可申请回收的原图"
-                finishing -> "正在核对传输结果"
-                live.paused -> "已暂停传输"
-                else -> "正在同步至 ${cur.targetLabel}"
-            }, 11, color = Ink.TextMuted,
-                modifier = Modifier.weight(1f))
-            SlideText("${live.finished.size}/${live.items.size} · ${live.percent}%", 11, 650, Ink.AccentText)
+        val eta = live.remainingSeconds(now)
+        Row(Modifier.fillMaxWidth().padding(top = 7.dp, bottom = 6.dp), Arrangement.spacedBy(6.dp)) {
+            SlideText("总进度  ${bytesLabel(live.completedBytes)} / ${bytesLabel(live.totalBytes)}",
+                12, 600, modifier = Modifier.weight(1f))
+            SlideText("${live.percent}%", 12, 700, Ink.AccentText)
         }
         MonitorTrack(live.percent, true)
-        Column(Modifier.fillMaxWidth().padding(top = 9.dp).slideSurface(12.dp).clickable(role = Role.Button) { work.push(Panel.LIVE) }
-            .padding(10.dp, 8.dp), Arrangement.spacedBy(7.dp)) {
-            if (cur.id !in live.finished) {
-                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                    Icon(fileIcon(cur.displayName), null, Modifier.size(14.dp), Ink.AccentText)
-                    Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
-                        SlideText(cur.displayName, 11.5, 600)
-                        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-                            SlideText("${bytesLabel(live.activeBytes[cur.id] ?: 0)} / ${bytesLabel(cur.size)}", 10.5, color = Ink.TextPlaceholder)
-                            SlideText("${live.percentOf(cur)}%", 10.5, color = Ink.TextPlaceholder)
-                        }
-                        key(cur.id) { MonitorTrack(live.percentOf(cur)) }
-                    }
-                }
-                SlideDivider()
-            }
-            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-                val queued = live.items.size - live.finished.size - live.activeBytes.size
-                val failed = live.finished.values.count { it == SyncOperationStatus.FAILED }
-                val stats = buildList {
-                    add("已处理 ${live.finished.size} 项")
-                    if (live.activeBytes.isNotEmpty()) add("${live.activeBytes.size} 项传输中")
-                    if (failed > 0) add("失败 $failed 项") else if (queued > 0) add("排队 $queued 项")
-                }
-                SlideText(stats.joinToString(" · "), 11, color = if (failed > 0) Warning else Ink.TextMuted,
-                    modifier = Modifier.weight(1f), lines = 2)
-                SlideText("查看队列 ›", 11.5, 600, Ink.AccentText)
-            }
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.spacedBy(6.dp)) {
+            SlideText("已处理 ${live.finished.size} / ${live.items.size} 个文件", 11, color = Ink.TextMuted,
+                modifier = Modifier.weight(1f))
+            if (eta != null) SlideText("剩余约 ${durationLabel(eta)}", 11, color = Ink.TextMuted)
+        }
+    }
+}
+
+@Composable
+internal fun RuleTransfers(ruleId: String, live: LiveTransfer, work: SyncWorkspace) {
+    val files = remember(ruleId, live.items) { live.items.filter { it.ruleId == ruleId } }
+    val now = transferClock()
+    val active = live.activeFiles.filter { it.ruleId == ruleId }
+    val total = remember(files) { files.sumOf { it.size.coerceAtLeast(0) } }
+    val completed = remember(files, live.finished) { files.filter { it.id in live.finished } }
+    val done = remember(completed) { completed.sumOf { if (live.finished[it.id] == SyncOperationStatus.SUCCESS) it.size else 0L } }
+    val sent = done + active.sumOf { live.activeBytes[it.id] ?: 0L }
+    val percent = (100.0 * sent / total.coerceAtLeast(1)).toInt().coerceIn(0, 100)
+    val speed = if (files.size == live.items.size) live.speedAt(now) else active.sumOf { live.fileRates[it.id]?.at(now) ?: 0L }
+    Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(9.dp)) {
+        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+            SlideText("${completed.size} / ${files.size} 个文件 · $percent%", 12.5, 600)
+            SlideText(if (live.paused) "已暂停" else "${bytesLabel(speed)}/s", 12.5, 650, Ink.AccentText)
+        }
+        MonitorTrack(percent, true)
+        for (file in active.take(3)) key(file.id) { TransferRow(live, file, now) }
+        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            val queued = (files.size - completed.size - active.size).coerceAtLeast(0)
+            SlideText("传输 ${active.size} · 排队 $queued", 11.5, color = Ink.TextMuted)
+            TextLink("查看队列 ›") { work.push(Panel.LIVE) }
         }
     }
 }
@@ -143,11 +194,12 @@ internal fun LiveCard(live: LiveTransfer, rules: List<SyncRule>, work: SyncWorks
 @Composable
 internal fun LiveQueueSheet(live: LiveTransfer, work: SyncWorkspace, vm: SyncSettingsViewModel) {
     val cur = live.current ?: live.items.lastOrNull() ?: return
+    val now = transferClock()
     val state by vm.uiState.collectAsState()
     val rule = state.rules.firstOrNull { it.id == cur.ruleId }
     SlideSheet("实时同步队列", work::close, scrollable = false, dock = {
         SlideButton("停止同步", primary = false) { vm.cancelSync(); work.close() }
-        SlideButton(if (live.paused) "继续同步" else "暂停同步", Modifier.weight(1f),
+        if (!live.finishing) SlideButton(if (live.paused) "继续同步" else "暂停同步", Modifier.weight(1f),
             icon = if (live.paused) SlideIcons.Play else SlideIcons.Pause) { vm.pauseSync(!live.paused) }
     }) {
         Column(Modifier.fillMaxWidth().warmSurface(20.dp, elevation = 3.dp).padding(12.dp, 10.dp)) {
@@ -156,7 +208,7 @@ internal fun LiveQueueSheet(live: LiveTransfer, work: SyncWorkspace, vm: SyncSet
                     SlideText(rule?.displayName ?: cur.targetName, 13.5, 700)
                     SlideText(cur.targetLabel, 10.5, color = Ink.TextMuted)
                 }
-                Rate(live)
+                Rate(live, now)
             }
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), Arrangement.spacedBy(6.dp)) {
                 SlideText("总进度 ${live.finished.size}/${live.items.size} 项 · ${bytesLabel(live.completedBytes)} / ${bytesLabel(live.totalBytes)}",
@@ -173,31 +225,27 @@ internal fun LiveQueueSheet(live: LiveTransfer, work: SyncWorkspace, vm: SyncSet
             items(live.items, key = { it.id }) { file ->
                 val status = live.finished[file.id]
                 val active = file.id in live.activeBytes
-                val done = status == SyncOperationStatus.SUCCESS
-                val color = when { active -> Ink.AccentText; done -> Success; status == null -> Ink.TextPlaceholder; else -> Warning }
-                val percent = live.percentOf(file)
-                Row(Modifier.fillMaxWidth().background(if (active) Color(0xFFFFF7ED) else Color.Transparent)
-                    .padding(10.dp,7.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                    Box(Modifier.size(20.dp).background(color.copy(.10f), RoundedCornerShape(6.dp)), Alignment.Center) {
-                        Icon(if (done) SlideIcons.Check else fileIcon(file.displayName), null, Modifier.size(13.dp), color)
+                if (active) {
+                    Box(Modifier.fillMaxWidth().background(Color(0xFFFFF7ED)).padding(10.dp, 8.dp)) {
+                        TransferRow(live, file, now)
                     }
-                    Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
-                        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-                            SlideText(file.displayName, 12, if (done) 400 else 600, if (done) Ink.SoftInk else Ink.TextMain,
-                                Modifier.weight(1f, false))
-                            SlideText((if (active) "${bytesLabel(live.activeBytes.getValue(file.id))}/" else "") + bytesLabel(file.size),
-                                10.5, color = Ink.TextPlaceholder)
-                        }
-                        if (active) MonitorTrack(percent)
+                } else {
+                    val done = status == SyncOperationStatus.SUCCESS
+                    val color = when { done -> Success; status == null -> Ink.TextPlaceholder; else -> Warning }
+                    Row(Modifier.fillMaxWidth().padding(10.dp, 8.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                        if (file.previewUri != null) SyncThumbnail(file.previewUri, file.displayName)
+                        else Icon(if (done) SlideIcons.Check else fileIcon(file.displayName), null, Modifier.size(14.dp), color)
+                        SlideText(file.displayName, 12, if (done) 400 else 600, if (done) Ink.SoftInk else Ink.TextMain,
+                            Modifier.weight(1f))
+                        SlideText(bytesLabel(file.size), 10.5, color = Ink.TextPlaceholder)
+                        SlideText(when (status) {
+                            SyncOperationStatus.SUCCESS -> "完成"
+                            SyncOperationStatus.CANCELLED -> "取消"
+                            SyncOperationStatus.SKIPPED -> "跳过"
+                            null -> "等待"
+                            else -> "失败"
+                        }, 10.5, 650, color)
                     }
-                    SlideText(when {
-                        done -> "完成"
-                        status == SyncOperationStatus.CANCELLED -> "取消"
-                        status == SyncOperationStatus.SKIPPED -> "跳过"
-                        status != null -> "失败"
-                        active -> "$percent%"
-                        else -> "等待"
-                    }, 10.5, 650, color)
                 }
                 if (file.id != live.items.last().id) SlideDivider()
             }

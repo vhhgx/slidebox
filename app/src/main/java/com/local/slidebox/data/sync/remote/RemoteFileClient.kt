@@ -5,6 +5,7 @@ import com.local.slidebox.data.sync.SyncTrashFileExpectation
 import com.local.slidebox.data.sync.TrashRestoreConflictPolicy
 import com.local.slidebox.data.sync.TrashRestoreStatus
 import java.io.InputStream
+import java.io.OutputStream
 
 interface RemoteFileClient {
     suspend fun testConnection(): Result<Unit>
@@ -32,6 +33,8 @@ interface RemoteFileClient {
     suspend fun uploadReplacing(expected: RemoteFileEntry, input: InputStream, size: Long): Result<Unit> =
         Result.failure(UnsupportedOperationException("该连接不支持安全替换"))
     suspend fun download(path: String): Result<InputStream>
+    /** Decorate the network-to-cache write, never the later local import. */
+    suspend fun download(path: String, monitor: (OutputStream) -> OutputStream): Result<InputStream> = download(path)
     suspend fun ensureDirectory(path: String): Result<Unit>
     suspend fun probeTrashDirectory(path: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("远程回收目录写入探针未实现：${normalizeRemotePath(path)}"))

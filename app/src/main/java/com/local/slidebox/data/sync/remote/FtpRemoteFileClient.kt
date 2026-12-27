@@ -14,6 +14,7 @@ import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPFile
 import java.io.ByteArrayInputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 
 class FtpRemoteFileClient(
@@ -89,13 +90,15 @@ class FtpRemoteFileClient(
         return hash
     }
 
-    override suspend fun download(path: String): Result<InputStream> {
+    override suspend fun download(path: String): Result<InputStream> = download(path) { it }
+
+    override suspend fun download(path: String, monitor: (OutputStream) -> OutputStream): Result<InputStream> {
         remoteSyncFilePathSafetyFailure<InputStream>(path)?.let { return it }
         return withClient(path) { client ->
             val temp = createRemoteDownloadTempFile()
             try {
                 temp.outputStream().use { output ->
-                    if (!client.retrieveFile(normalizeRemotePath(path), output)) {
+                    if (!client.retrieveFile(normalizeRemotePath(path), monitor(output))) {
                         error(client.replyString.ifBlank { "FTP 下载失败" })
                     }
                 }

@@ -17,6 +17,7 @@ import com.local.slidebox.data.sync.trashFileIdentityError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.EnumSet
 import java.util.UUID
 
@@ -113,7 +114,9 @@ class SmbRemoteFileClient(
             file.inputStream.use(SyncContentHasher::sha256)
         }
 
-    override suspend fun download(path: String): Result<InputStream> {
+    override suspend fun download(path: String): Result<InputStream> = download(path) { it }
+
+    override suspend fun download(path: String, monitor: (OutputStream) -> OutputStream): Result<InputStream> {
         remoteSyncFilePathSafetyFailure<InputStream>(path)?.let { return it }
         return withShare { share ->
             val temp = createRemoteDownloadTempFile()
@@ -126,7 +129,7 @@ class SmbRemoteFileClient(
                     SMB2CreateDisposition.FILE_OPEN,
                     EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
                 ).use { file ->
-                    temp.outputStream().use { output -> file.inputStream.use { it.copyTo(output) } }
+                    temp.outputStream().use { output -> file.inputStream.use { it.copyTo(monitor(output)) } }
                 }
                 TempFileInputStream(temp)
             } catch (error: Throwable) {

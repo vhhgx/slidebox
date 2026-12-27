@@ -54,7 +54,7 @@ internal fun SyncTools(
         }
         if (active && state.isSyncing) {
             Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
-                if (live != null) LiveCard(live, state.rules, work, vm)
+                if (live != null) LiveCard(live, work, vm)
                 else PulseBanner(state, vm, state.rules, attention = 0)
             }
         }

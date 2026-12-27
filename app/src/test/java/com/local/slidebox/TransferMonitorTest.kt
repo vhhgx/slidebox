@@ -48,6 +48,65 @@ class TransferMonitorTest {
         assertEquals(file, monitor.state.value?.current)
     }
 
+    @Test fun simultaneousUploadAndDownloadHaveIndependentRatesAndExpireWhenStalled() {
+        var now = 0L
+        val monitor = TransferMonitor { now }
+        val download = file.copy(id = "download", type = SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL)
+        monitor.start(SyncExecutionPlan(listOf(file, download)))
+        val up = monitor.track(ByteArray(200).inputStream(), file)
+        val saved = java.io.ByteArrayOutputStream()
+        val down = monitor.trackDownload(saved, download)
+        now += 500_000_000
+        up.read(ByteArray(100))
+        down.write(ByteArray(50), 0, 50)
+        val state = monitor.state.value!!
+        assertEquals(listOf(file, download), state.activeFiles)
+        assertEquals(200L, state.fileRates.getValue(file.id).at(now))
+        assertEquals(100L, state.fileRates.getValue(download.id).at(now))
+        assertEquals(150L, state.completedBytes)
+        assertEquals(37, state.percent)
+        assertEquals(300L, state.speedAt(now))
+        assertEquals(1L, state.remainingSeconds(now))
+        assertEquals(50, saved.size())
+        monitor.guardImport(saved.toByteArray().inputStream()).use { it.readBytes() }
+        assertEquals(150L, monitor.state.value!!.completedBytes)
+        now += 500_000_000
+        up.read(ByteArray(50))
+        assertEquals(200L, monitor.state.value!!.rate.at(now))
+        assertEquals(1L, monitor.state.value!!.remainingSeconds(now))
+        now += 3_000_000_000
+        assertEquals(0L, monitor.state.value!!.rate.at(now))
+        assertNull(monitor.state.value!!.remainingSeconds(now))
+        monitor.pause(true)
+        assertTrue(monitor.state.value!!.fileRates.isEmpty())
+        monitor.pause(false)
+        now += 500_000_000
+        down.write(ByteArray(100))
+        assertEquals(200L, monitor.state.value!!.fileRates.getValue(download.id).at(now))
+        monitor.complete(SyncOperationResult(file, SyncOperationStatus.FAILED))
+        assertEquals(listOf(download), monitor.state.value!!.activeFiles)
+        assertNull(monitor.state.value!!.remainingSeconds(now))
+        monitor.cancel()
+        assertThrows(InterruptedIOException::class.java) { down.write(1) }
+        assertEquals(150, saved.size())
+    }
+
+    @Test fun reconnectResetsOnlyTheRetriedFile() {
+        var now = 0L
+        val monitor = TransferMonitor { now }
+        monitor.start(SyncExecutionPlan(listOf(file)))
+        val original = monitor.track(ByteArray(200).inputStream(), file)
+        now += 500_000_000
+        original.read(ByteArray(100))
+        val retry = monitor.track(ByteArray(200).inputStream(), file)
+        assertEquals(0L, monitor.state.value!!.fileRates.getValue(file.id).at(now))
+        assertEquals(0L, monitor.state.value!!.completedBytes)
+        now += 500_000_000
+        retry.read(ByteArray(50))
+        assertEquals(100L, monitor.state.value!!.fileRates.getValue(file.id).at(now))
+        assertEquals(25, monitor.state.value!!.percent)
+    }
+
     @Test fun pausedInputUnblocksOnCancelAndNeverReadsMoreBytes() {
         val monitor = TransferMonitor()
         monitor.start(SyncExecutionPlan(operations = listOf(file)))

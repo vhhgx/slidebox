@@ -13,6 +13,7 @@ import okhttp3.Response
 import okio.BufferedSink
 import okio.source
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -131,11 +132,13 @@ class WebDavRemoteFileClient(
         stagedUpload(target, size, expected, ::stat, { put(it, input, size) }, ::move, ::remove)
     }
 
-    override suspend fun download(path: String): Result<InputStream> = io {
+    override suspend fun download(path: String): Result<InputStream> = download(path) { it }
+
+    override suspend fun download(path: String, monitor: (OutputStream) -> OutputStream): Result<InputStream> = io {
         remoteSyncFilePathSafetyError(path)?.let(::error)
         val file = createRemoteDownloadTempFile()
         try {
-            read(path) { stream -> file.outputStream().use { stream.copyTo(it) } }
+            read(path) { stream -> file.outputStream().use { stream.copyTo(monitor(it)) } }
             TempFileInputStream(file)
         } catch (failure: Throwable) {
             file.delete()

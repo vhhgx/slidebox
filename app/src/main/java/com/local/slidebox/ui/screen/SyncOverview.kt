@@ -29,12 +29,13 @@ import com.local.slidebox.data.screenshots.ScreenshotStore
 @Composable
 internal fun SyncOverview(
     state: SyncSettingsUiState, vm: SyncSettingsViewModel, work: SyncWorkspace,
-    live: LiveTransfer?, trashCount: Int, onBack: (() -> Unit)?
+    live: LiveTransfer?, onBack: (() -> Unit)?
 ) {
     val accounts = work.page == SyncPage.ACCOUNTS
     val rules = remember(state.rules) { state.rules.filterNot { it.options.archived } }
     val empty = state.accounts.isEmpty()
     val more: @Composable RowScope.() -> Unit = {
+        if (!accounts) SlideAction(SlideIcons.History, "同步记录") { work.go(SyncPage.LOGS) }
         SlideAction(SlideIcons.Tune, "同步设置") { work.push(Panel.GLOBAL) }
         if (!empty && !accounts) SlideAction(SlideIcons.Plus, "新建规则", true) { work.create(state) }
     }
@@ -47,12 +48,18 @@ internal fun SyncOverview(
         }, actions = more)
         val context = LocalContext.current
         val aiEnabled by remember(context) { ScreenshotStore(context).enabled }.collectAsState(false)
-        val stats = remember(state.rules, state.recentLogs, state.failureCounts, state.backgroundTwoWaySyncEnabled, aiEnabled, live?.current?.ruleId, live?.paused) {
+        val activeIds = live?.activeFiles?.mapTo(mutableSetOf()) { it.ruleId }.orEmpty() +
+            listOfNotNull(live?.current?.ruleId)
+        val ordered = remember(rules, activeIds) { rules.sortedByDescending { it.id in activeIds } }
+        val stats = remember(state.rules, state.recentLogs, state.failureCounts, state.backgroundTwoWaySyncEnabled, aiEnabled, activeIds, live?.paused) {
             rules.associate { it.id to it.badge(state, aiEnabled, live) }
         }
         val attention = stats.values.count { it.color == Warning }
         val showEmpty = empty || (!accounts && rules.isEmpty())
         val rulesList = androidx.compose.foundation.lazy.rememberLazyListState()
+        LaunchedEffect(state.isSyncing, live != null, accounts) {
+            if (!accounts && (state.isSyncing || live != null)) rulesList.scrollToItem(0)
+        }
         val accountsList = androidx.compose.foundation.lazy.rememberLazyListState()
         val tabs: @Composable () -> Unit = {
             if (onBack == null) Row(Modifier.padding(bottom = 12.dp).background(Color(0x0E171717), CircleShape)
@@ -88,12 +95,11 @@ internal fun SyncOverview(
                         }
                     }
                 }
-                if (!accounts) Utilities(work, trashCount.takeUnless { empty })
             }
         } else LazyColumn(
             Modifier.fillMaxSize(), state = if (accounts) accountsList else rulesList,
             contentPadding = PaddingValues(18.dp, 6.dp, 18.dp, 12.dp),
-            verticalArrangement = if (accounts) Arrangement.Top else UtilitiesAtBottom
+            verticalArrangement = Arrangement.Top
         ) {
             item(key = "tabs") { tabs() }
             if (accounts) {
@@ -113,7 +119,7 @@ internal fun SyncOverview(
                 }
             } else {
                 item {
-                    if (live != null) LiveCard(live, rules, work, vm)
+                    if (live != null) LiveCard(live, work, vm)
                     else {
                         val last = state.recentLogs.firstOrNull()
                         val problem = last?.let { state.failureCounts[it.id] }
@@ -145,34 +151,9 @@ internal fun SyncOverview(
                         } else PulseBanner(state, vm, rules, attention)
                     }
                 }
-                items(rules, key = { it.id }, contentType = { "rule" }) { rule ->
+                items(ordered, key = { it.id }, contentType = { "rule" }) { rule ->
                     RuleCard(rule, stats.getValue(rule.id), state, work, live, vm)
                 }
-                item(key = "tools") { Utilities(work, trashCount) }
-            }
-        }
-    }
-}
-
-private object UtilitiesAtBottom : Arrangement.Vertical {
-    override fun Density.arrange(totalSize: Int, sizes: IntArray, outPositions: IntArray) {
-        var y = 0
-        sizes.forEachIndexed { i, height ->
-            outPositions[i] = if (i == sizes.lastIndex) maxOf(y, totalSize - height) else y
-            y += height
-        }
-    }
-}
-
-@Composable
-private fun Utilities(work: SyncWorkspace, count: Int?) {
-    Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.spacedBy(8.dp)) {
-        listOf("同步记录", "回收站" + (count?.let { " · $it" } ?: "")).forEachIndexed { i, title ->
-            Row(Modifier.weight(1f).heightIn(min = 38.dp).slideSurface(13.dp)
-                .clickable(role = Role.Button) { work.go(if (i == 0) SyncPage.LOGS else SyncPage.TRASH) },
-                Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
-                Icon(if (i == 0) SlideIcons.History else SlideIcons.Trash, null, Modifier.size(14.dp), Ink.SoftInk)
-                SlideText(title, 12, 550, Ink.SoftInk)
             }
         }
     }
@@ -197,7 +178,7 @@ internal fun PulseBanner(state: SyncSettingsUiState, vm: SyncSettingsViewModel, 
         Column(Modifier.weight(1f), Arrangement.spacedBy(1.dp)) {
             SlideText(when {
                 state.verifyingTrash -> "正在核验原图回收状态"
-                checking -> "正在复核已确认的文件"
+                checking -> "正在准备传输"
                 busy -> when (progress?.phase) {
                     SyncProgressPhase.UPLOADING -> "正在上传"
                     SyncProgressPhase.DOWNLOADING -> "正在下载"
@@ -210,7 +191,7 @@ internal fun PulseBanner(state: SyncSettingsUiState, vm: SyncSettingsViewModel, 
             }, 12.5, 600, lines = 2)
             SlideText(when {
                 state.verifyingTrash -> "正在检查哪些原图已进入系统回收站"
-                checking -> scan?.let { "$it · 复核通过后开始传输" } ?: "正在核对两端文件，复核通过后开始传输"
+                checking -> targets ?: scan ?: "即将开始传输"
                 busy && targets != null -> targets
                 busy && scan != null -> "$scan · 尚未传输"
                 busy -> progress?.toDisplayText() ?: state.syncStatusText ?: "正在检查文件"
@@ -231,7 +212,7 @@ private data class RuleBadge(val title: String, val detail: String, val icon: Im
 private fun SyncRule.badge(state: SyncSettingsUiState, ai: Boolean, live: LiveTransfer?): RuleBadge {
     val log = state.recentLogs.firstOrNull { it.accountId == accountId && it.targetId == targetId }
     return when {
-        live?.current?.ruleId == id -> RuleBadge(if (live.paused) "已暂停" else "同步中", "", SlideIcons.Sync, Ink.AccentText)
+        live?.current?.ruleId == id || live?.activeFiles?.any { it.ruleId == id } == true -> RuleBadge(if (live.paused) "已暂停" else "同步中", "", SlideIcons.Sync, Ink.AccentText)
         options.invalid -> RuleBadge("配置异常", "请重新配置", SlideIcons.Alert, Warning)
         options.aiOnly && !ai -> RuleBadge("待启用", "AI 截图分析已关闭")
         !active -> RuleBadge("已暂停", "已暂停自动同步")
@@ -245,8 +226,7 @@ private fun SyncRule.badge(state: SyncSettingsUiState, ai: Boolean, live: LiveTr
         log?.message?.startsWith("同步未开始 · ") == true -> RuleBadge("未开始", "请检查规则后重试", SlideIcons.Alert, Warning)
         log?.failedRun == true -> RuleBadge(log.failureTitle(), state.failureCounts[log.id]?.label ?: "检查同步记录",
             SlideIcons.Alert, Warning)
-        mode == SyncMode.PHONE_TO_REMOTE_MOVE -> RuleBadge("仅手动", if (targetType == SyncTargetType.ALBUM)
-            "上传并校验后回收原图" else "上传后回收手机文件")
+        mode == SyncMode.PHONE_TO_REMOTE_MOVE -> RuleBadge("仅手动", "上传后回收手机目录中的源文件")
         mode == SyncMode.REMOTE_TO_PHONE_MOVE -> RuleBadge("仅手动", "下载后回收远端文件")
         options.frequency == RuleFrequency.MANUAL -> RuleBadge("仅手动", "随时点击立刻同步")
         options.frequency == RuleFrequency.GLOBAL && !state.backgroundTwoWaySyncEnabled -> RuleBadge("后台暂停", "可点立刻同步")
@@ -267,9 +247,9 @@ internal fun SyncRule.kindIcon() = when {
 private fun RuleCard(rule: SyncRule, badge: RuleBadge, state: SyncSettingsUiState, work: SyncWorkspace,
                      live: LiveTransfer?, vm: SyncSettingsViewModel) {
     val warning = badge.color == Warning
-    val active = rule.id == live?.current?.ruleId
+    val active = rule.id == live?.current?.ruleId || live?.activeFiles?.any { it.ruleId == rule.id } == true
     val account = state.accounts.find { it.id == rule.accountId }
-    val layer = if (warning) Modifier.warmSurface(error = true) else Modifier.slideSurface(18.dp, elevation = 1.dp)
+    val layer = if (active) Modifier.warmSurface(18.dp) else if (warning) Modifier.warmSurface(error = true) else Modifier.slideSurface(18.dp, elevation = 1.dp)
     Column(Modifier.fillMaxWidth().padding(bottom = 10.dp).then(layer).padding(14.dp,13.dp,14.dp,12.dp)) {
         Row(Modifier.fillMaxWidth().clickable(role = Role.Button) { work.open(rule) },
             Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
@@ -284,33 +264,24 @@ private fun RuleCard(rule: SyncRule, badge: RuleBadge, state: SyncSettingsUiStat
             }
         }
         SlideDivider(Modifier.padding(top = 10.dp, bottom = 9.dp))
-        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
+        if (active) {
+            RuleTransfers(rule.id, live, work)
+        } else Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
             Icon(SlideIcons.Clock, null, Modifier.size(14.dp), Ink.TextPlaceholder)
-            val status = when {
-                active -> if (live?.paused == true) "已暂停传输" else "传输中 · ${live?.percent}%"
-                rule.movesPhotos && warning -> "校验成功后回收原图"
-                else -> badge.detail
-            }
+            val status = badge.detail
             val schedule = if (rule.mode.moving) rule.mode.direction
                 else rule.options.schedule(rule.mode, state.syncScheduleSettings.interval)
             SlideText("$schedule · $status", 11.5,
                 color = Ink.TextPlaceholder, modifier = Modifier.weight(1f), lines = 2)
-            val last = state.recentLogs.firstOrNull { it.accountId == rule.accountId && it.targetId == rule.targetId }
-            val retry = last?.takeIf { rule.movesPhotos && it.failedRun }?.let { state.failureCounts[it.id] }
-                ?.takeIf { it.ruleId == rule.id && it.uploads > 0 && it.uploads == it.failed }
             SyncPill(when {
-                active -> "查看进度"
                 rule.options.invalid -> "调整规则"
-                retry != null -> "重试 ${retry.uploads} 张"
-                rule.movesPhotos -> "上传并回收"
                 warning -> "重新同步"
                 else -> "立刻同步"
-            }, when { active -> SlideIcons.Eye; retry != null -> SlideIcons.Refresh; else -> SlideIcons.Play },
-                warning, enabled = active || (!state.isSyncing && live == null)) {
+            }, SlideIcons.Play,
+                warning, enabled = !state.isSyncing && live == null) {
                 when {
-                    active -> work.push(Panel.LIVE)
                     rule.options.invalid -> work.open(rule)
-                    else -> vm.startSync(listOf(rule), retry?.logId)
+                    else -> vm.startSync(listOf(rule))
                 }
             }
         }

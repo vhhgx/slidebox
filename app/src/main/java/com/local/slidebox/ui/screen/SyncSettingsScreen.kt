@@ -82,7 +82,7 @@ fun SyncSettingsScreen(
             vm.clearMessages()
         }
     }
-    LaunchedEffect(live == null) {
+    LaunchedEffect(active, live == null, work.panel) {
         if (active && live == null && work.panel == Panel.LIVE) work.pop()
     }
     BackHandler(active && (preview != null && work.panel != Panel.CONFLICT || work.panel == null && (tools || accountsOnly))) {
@@ -99,7 +99,7 @@ fun SyncSettingsScreen(
             settingsPage -> SettingsScreen(photoReadAccess, state, trashCount, onRequestPermission, onOpenSettings,
                 onOpenScreenshots, { unlockThen { work.push(Panel.GLOBAL) } }, vm::setSyncSafetySettings,
                 { unlockThen { work.go(SyncPage.TRASH) } })
-            else -> SyncOverview(state, vm, work, live, trashCount, if (accountsOnly) onBack else null)
+            else -> SyncOverview(state, vm, work, live, if (accountsOnly) onBack else null)
         }
         if (active && message != null && work.panel == null && access.open) {
             Text(message, Modifier.align(Alignment.BottomCenter).padding(20.dp, 12.dp)

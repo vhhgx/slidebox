@@ -2233,15 +2233,15 @@ class SyncRepository(
     ): String? {
         if (isCancellationRequested(errors)) return null
         updateRuleProgress(SyncProgressPhase.DOWNLOADING, rule, _syncProgress.value?.completedOps ?: 0, remote.name)
-        val input = client.download(remote.path).getOrNull()
+        val operation = findPlanOperation(plan, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, localPath)
+        val input = client.download(remote.path) { transfers.trackDownload(it, operation) }.getOrNull()
         if (input == null) {
             val message = "下载失败：${remote.path}"
             errors += message
             recordOperationResult(plan, operationResults, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, localPath, SyncOperationStatus.FAILED, message)
             return null
         }
-        val operation = findPlanOperation(plan, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, localPath)
-        val writtenPath = transfers.track(input, operation).use {
+        val writtenPath = transfers.guardImport(input).use {
             if (operation == null || (overwrite && operation.destinationSize == null)) null
             else if (localClient.writePlannedFile(localPath, it, remote.size, operation.destinationSize,
                     operation.destinationModifiedAt)) localPath else null
@@ -3258,7 +3258,8 @@ class SyncRepository(
     ): PhotoItem? {
         if (isCancellationRequested(errors)) return null
         updateRuleProgress(SyncProgressPhase.DOWNLOADING, rule, _syncProgress.value?.completedOps ?: 0, displayName)
-        val input = client.download(remote.path).getOrNull()
+        val operation = findPlanOperation(plan, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, displayName)
+        val input = client.download(remote.path) { transfers.trackDownload(it, operation) }.getOrNull()
         if (input == null) {
             val message = "下载失败：${remote.path}"
             errors += message
@@ -3268,8 +3269,7 @@ class SyncRepository(
         val root = rule.localRelativePath ?: "Pictures/${rule.targetName}/"
         val folder = displayName.substringBeforeLast('/', "")
         val path = listOf(root.trimEnd('/'), folder).filter { it.isNotEmpty() }.joinToString("/", postfix = "/")
-        val operation = findPlanOperation(plan, rule, SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL, remote.path, displayName)
-        val inserted = transfers.track(input, operation).use {
+        val inserted = transfers.guardImport(input).use {
             mediaRepository.insertImage(path, displayName.substringAfterLast('/'), it, remote.size)
         }
         val insertedPhoto = inserted.getOrNull()
