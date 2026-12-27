@@ -106,13 +106,14 @@ fun Modifier.slideSurface(
 }
 
 @Composable
-fun AlbumThumbnail(album: AlbumItem, modifier: Modifier, radius: Dp = 10.dp, elevation: Dp = 0.dp) {
+fun AlbumThumbnail(album: AlbumItem, modifier: Modifier, radius: Dp = 10.dp, elevation: Dp = 0.dp,
+                   pixels: Int = if (radius == 10.dp) 144 else 384) {
     Box(
         modifier.slideSurface(radius, Color(0xFFFFEDD5), Color.Transparent, elevation),
         contentAlignment = Alignment.Center
     ) {
         if (album.coverUri != null) {
-            AsyncImage(album.coverUri, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            PhotoThumbnail(album.coverUri, null, Modifier.fillMaxSize(), pixels, album.coverModified)
         } else {
             Icon(SlideIcons.Folder, null, Modifier.fillMaxSize(.48f), Ink.AccentText)
         }

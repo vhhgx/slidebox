@@ -98,7 +98,8 @@ class MediaRepository(
             }
         }
         return index.map { (key, cover) ->
-            AlbumItem(key, cover.name, key, cover.count, ContentUris.withAppendedId(MediaStoreHelper.imageCollection, cover.id))
+            AlbumItem(key, cover.name, key, cover.count, ContentUris.withAppendedId(MediaStoreHelper.imageCollection, cover.id),
+                coverModified = cover.modified)
         }.sortedWith(compareByDescending<AlbumItem> { it.photoCount }.thenBy { it.name })
     }
 

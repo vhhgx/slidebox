@@ -9,5 +9,6 @@ data class AlbumItem(
     val photoCount: Int,
     val coverUri: Uri?,
     val resident: Boolean = false,
-    val pinned: Boolean = false
+    val pinned: Boolean = false,
+    val coverModified: Long = 0
 )
