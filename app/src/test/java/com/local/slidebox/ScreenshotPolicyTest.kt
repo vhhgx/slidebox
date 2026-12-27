@@ -94,7 +94,10 @@ class ScreenshotPolicyTest {
         assertEquals(url, ScreenshotPolicy.endpoint("https://example.org"))
         assertEquals(url, ScreenshotPolicy.endpoint("https://example.org/v1/"))
         assertEquals(url, ScreenshotPolicy.endpoint(url))
-        for (endpoint in listOf("", "http://example.org", "https://a:b@example.org", "$url?key=abc", "$url#data")) {
+        assertEquals("http://example.org/v1/models", ScreenshotPolicy.modelsUrl("http://example.org"))
+        assertEquals("https://example.org/v1/models", ScreenshotPolicy.modelsUrl(url))
+        assertEquals("http://lan:11434/api/models", ScreenshotPolicy.modelsUrl("http://lan:11434/api/chat", true))
+        for (endpoint in listOf("", "ftp://example.org", "https://a:b@example.org", "$url?key=abc", "$url#data")) {
             assertTrue(runCatching { ScreenshotPolicy.endpoint(endpoint) }.isFailure)
         }
     }

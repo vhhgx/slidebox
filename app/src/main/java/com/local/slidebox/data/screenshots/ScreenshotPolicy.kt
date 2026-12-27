@@ -53,9 +53,9 @@ object ScreenshotPolicy {
 
     fun endpoint(value: String, customApi: Boolean = false): String {
         val uri = runCatching { URI(value.trim()) }.getOrNull()
-        require(uri != null && uri.scheme == "https" && uri.host != null &&
+        require(uri != null && uri.scheme in setOf("http", "https") && uri.host != null &&
             uri.userInfo == null && uri.fragment == null && uri.rawQuery == null) {
-            "请输入 HTTPS 接口地址，不要包含密钥或查询参数"
+            "请输入 HTTP 或 HTTPS 接口地址，不要包含密钥或查询参数"
         }
         if (customApi) return value.trim()
         val base = value.trim().trimEnd('/')
@@ -63,6 +63,17 @@ object ScreenshotPolicy {
             uri.path.trim('/').isEmpty() -> "$base/v1/chat/completions"
             base.endsWith("/v1") -> "$base/chat/completions"
             else -> base
+        }
+    }
+
+    fun modelsUrl(value: String, customApi: Boolean = false): String {
+        val url = endpoint(value, customApi).trimEnd('/')
+        val path = URI(url).path
+        return when {
+            path.endsWith("/chat/completions") -> url.removeSuffix("/chat/completions") + "/models"
+            path.isEmpty() -> "$url/v1/models"
+            path.endsWith("/v1") -> "$url/models"
+            else -> url.substringBeforeLast('/') + "/models"
         }
     }
 

@@ -40,15 +40,15 @@ class ScreenshotStore(private val context: Context) {
         )
     }
 
-    fun credentials(draft: ScreenshotConfig, key: String): ScreenshotConfig {
+    fun credentials(draft: ScreenshotConfig, key: String, listing: Boolean = false): ScreenshotConfig {
         val url = ScreenshotPolicy.endpoint(draft.endpoint, draft.customApi)
         val old = current()
         val encrypted = when {
             key.isNotBlank() -> PasswordCipher().encrypt(key.trim())
             old.encryptedKey.isNotBlank() && ScreenshotPolicy.endpoint(old.endpoint, old.customApi) == url -> old.encryptedKey
-            else -> error("请为此地址输入 API 密钥")
+            else -> ""
         }
-        require(draft.model.isNotBlank()) { "请填写支持图片的模型名称" }
+        require(listing || draft.model.isNotBlank()) { "请填写支持图片的模型名称" }
         return draft.copy(endpoint = url, model = draft.model.trim(), encryptedKey = encrypted)
     }
 

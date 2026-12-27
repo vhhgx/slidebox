@@ -10,7 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.URL
-import javax.net.ssl.HttpsURLConnection
+import java.net.HttpURLConnection
 import kotlin.math.max
 
 class VisionClient(private val context: Context) {
@@ -35,19 +35,32 @@ class VisionClient(private val context: Context) {
         } finally {
             bitmap.recycle()
         }
-        val key = PasswordCipher().decrypt(config.encryptedKey)
-        check(key.isNotBlank()) { "请重新输入 API 密钥" }
-        val body = VisionPayload.request(config, preview)
-        val connection = URL(ScreenshotPolicy.endpoint(config.endpoint, config.customApi)).openConnection() as HttpsURLConnection
+        val raw = VisionTransport.exchange(config, ScreenshotPolicy.endpoint(config.endpoint, config.customApi),
+            VisionPayload.request(config, preview))
+        return VisionPayload.archive(raw)
+    }
+
+    fun models(config: ScreenshotConfig) = VisionTransport.models(config)
+}
+
+internal object VisionTransport {
+    fun models(config: ScreenshotConfig): List<String> =
+        VisionPayload.models(exchange(config, ScreenshotPolicy.modelsUrl(config.endpoint, config.customApi), null))
+
+    fun exchange(config: ScreenshotConfig, address: String, body: JSONObject?): String {
+        val key = config.encryptedKey.takeIf { it.isNotBlank() }?.let { PasswordCipher().decrypt(it) }
+        val connection = URL(address).openConnection() as HttpURLConnection
         try {
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 15_000
             connection.readTimeout = 45_000
-            connection.requestMethod = "POST"
-            connection.doOutput = true
-            connection.setRequestProperty("Content-Type", "application/json")
-            connection.setRequestProperty("Authorization", "Bearer $key")
-            connection.outputStream.use { it.write(body.toString().toByteArray()) }
+            if (!key.isNullOrBlank()) connection.setRequestProperty("Authorization", "Bearer $key")
+            if (body != null) {
+                connection.requestMethod = "POST"
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.outputStream.use { it.write(body.toString().toByteArray()) }
+            }
             check(connection.responseCode in 200..299) { "视觉接口返回 HTTP ${connection.responseCode}" }
             val raw = connection.inputStream.bufferedReader().use { reader ->
                 val buffer = CharArray(4096)
@@ -55,12 +68,12 @@ class VisionClient(private val context: Context) {
                     while (true) {
                         val n = reader.read(buffer)
                         if (n < 0) break
-                        require(length + n <= 256_000)
+                        require(length + n <= (if (body == null) 2_000_000 else 256_000)) { "接口响应过大" }
                         append(buffer, 0, n)
                     }
                 }
             }
-            return VisionPayload.archive(raw)
+            return raw
         } finally {
             connection.disconnect()
         }
@@ -77,6 +90,14 @@ internal object VisionPayload {
         return JSONObject().put("model", config.model)
             .put("messages", JSONArray().put(JSONObject().put("role", "system").put("content", system))
                 .put(JSONObject().put("role", "user").put("content", content)))
+    }
+
+    fun models(raw: String): List<String> {
+        val data = runCatching { JSONObject(raw).optJSONArray("data") }.getOrNull()
+            ?: error("未返回兼容的模型列表，请手动输入")
+        return (0 until data.length()).mapNotNull {
+            (data.optJSONObject(it)?.opt("id") as? String)?.trim()?.takeIf(String::isNotBlank)
+        }.distinct().sorted().also { check(it.isNotEmpty()) { "没有可用模型，请检查权限或手动输入" } }
     }
 
     fun archive(raw: String): Boolean {
