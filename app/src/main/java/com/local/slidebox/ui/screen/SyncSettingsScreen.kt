@@ -47,7 +47,9 @@ fun SyncSettingsScreen(
     onBack: () -> Unit,
     shortcutAlbum: AlbumItem?,
     onShortcutConsumed: () -> Unit,
-    onSafety: () -> Unit
+    onSafety: () -> Unit,
+    selectedPhotos: List<com.local.slidebox.data.model.PhotoItem> = emptyList(),
+    onPhotosConsumed: () -> Unit = {}
 ) {
     val work = remember { SyncWorkspace(accountsOnly) }
     val app = LocalAppContainer.current
@@ -116,6 +118,27 @@ fun SyncSettingsScreen(
         return
     }
     if (!access.open) return
+    if (selectedPhotos.isNotEmpty() && !state.isLoading && !state.isSyncing &&
+        preview == null && state.lastSyncResult == null) {
+        val choices = state.rules.filter { rule ->
+            rule.targetType == SyncTargetType.ALBUM && rule.active && !rule.options.aiOnly &&
+                (rule.movesPhotos || rule.mode == SyncMode.PHONE_TO_REMOTE_BACKUP) &&
+                rule.localRelativePath == selectedPhotos.first().relativePath
+        }
+        SlideSheet("仅同步所选 ${selectedPhotos.size} 张", onPhotosConsumed) {
+            if (choices.isEmpty()) {
+                SlideNotice("请先为此相册启用备份到远端或手机 → 远端规则，再返回相册选择照片。")
+                TextLink("返回同步规则") { onPhotosConsumed() }
+            }
+            choices.forEach { rule ->
+                SlideRow(rule.displayName, "${rule.mode.direction} · ${rule.remotePath}", rule.kindIcon()) {
+                    vm.previewPhotos(rule, selectedPhotos)
+                    onPhotosConsumed()
+                }
+            }
+        }
+        return
+    }
     // Settings and sync share a ViewModel. Only the unlocked, visible workflow may launch
     // a system dialog for the operation it owns, even after switching tabs or resuming.
     if (!accountsOnly && (!settingsPage || tools)) {

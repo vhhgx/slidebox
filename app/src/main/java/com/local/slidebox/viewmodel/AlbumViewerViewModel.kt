@@ -15,6 +15,11 @@ import com.local.slidebox.data.model.MediaOperationResult
 import com.local.slidebox.data.model.PhotoItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import com.local.slidebox.data.MediaTrashState
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -44,8 +49,130 @@ internal class AlbumViewerViewModel(
     private var pending: Operation? = null
     private data class Operation(val photo: PhotoItem, val destination: AlbumItem?)
 
-    fun refresh() {
+    var selected by mutableStateOf(emptySet<Long>())
+    var dragging = false
+    var selecting by mutableStateOf(false)
+    var progress by mutableStateOf("")
+    private var authorization: CompletableDeferred<Boolean>? = null
+    fun clearSelection() { selected = emptySet(); selecting = false }
+    fun toggle(id: Long) {
         if (busy) return
+        selecting = true
+        selected = if (id in selected) selected - id else selected + id
+    }
+
+    private suspend fun page(limit: Int, offset: Int) = when (albumId) {
+        "@ALL" -> media.loadAllPhotos(limit, offset)
+        "@RECENT" -> if (offset >= MediaRepository.RECENT_LIMIT) Result.success(emptyList())
+            else media.loadRecentPhotos(minOf(limit, MediaRepository.RECENT_LIMIT - offset), offset)
+        "@UNCATEGORIZED" -> media.loadUncategorizedPhotos(albums.targetAlbums.first().map { it.relativePath }.toSet(), limit, offset)
+        else -> media.loadPhotos(albumId, limit, offset)
+    }
+
+    fun selectAll(invert: Boolean = false) {
+        if (busy) return
+        job?.cancel()
+        loading = false
+        busy = true
+        progress = "读取整个相册…"
+        val before = selected
+        viewModelScope.launch {
+            try {
+                val (rows, ids) = withContext(Dispatchers.Default) {
+                    val rows = page(Int.MAX_VALUE, 0).getOrThrow().distinctBy { it.id }
+                    rows to rows.mapNotNullTo(hashSetOf()) { if (invert && it.id in before) null else it.id }
+                }
+                photos = rows
+                totalCount = rows.size
+                endReached = true
+                selected = ids
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { message = "无法读取整个相册" }
+            finally { busy = false; progress = "" }
+        }
+    }
+
+    fun newDestination(name: String, copy: Boolean) {
+        viewModelScope.launch {
+            albums.createAlbum(name).onSuccess { batch(it, copy) }.onFailure { message = it.message }
+        }
+    }
+
+    private suspend fun authorize(request: MediaOperationResult): Boolean = when (request) {
+        MediaOperationResult.Success -> true
+        is MediaOperationResult.Failed -> error(request.message)
+        is MediaOperationResult.PermissionRequired -> {
+            val answer = CompletableDeferred<Boolean>()
+            authorization = answer
+            pendingIntent = request.pendingIntent
+            try { answer.await() } finally { authorization = null }
+        }
+    }
+
+    fun batch(destination: AlbumItem?, copy: Boolean = false) {
+        if (busy || selected.isEmpty()) return
+        val targets = photos.filter { it.id in selected }
+        job?.cancel()
+        busy = true
+        loading = false
+        progress = "准备处理 ${targets.size} 张"
+        viewModelScope.launch {
+            val completed = hashSetOf<Long>()
+            var problem: String? = null
+            try {
+                val modern = Build.VERSION.SDK_INT >= 30
+                for (chunk in targets.chunked(400)) {
+                    ensureActive()
+                    val batch = chunk.filter { media.unchangedForUpload(it) }
+                    if (batch.isEmpty()) continue
+                    if (modern && !copy) {
+                        val request = if (destination == null) media.createBatchTrashRequest(batch)
+                            else media.createBatchWriteRequest(batch)
+                        if (!authorize(request)) { problem = "已取消授权"; break }
+                    }
+                    val states = if (modern && destination == null) media.knownTrashStates(batch.map { it.uri }) else emptyMap()
+                    for (photo in batch) {
+                        ensureActive()
+                        val ok = try {
+                            when {
+                                copy -> media.copyPhotoToAlbum(photo, requireNotNull(destination))
+                                modern && destination == null -> (states[photo.uri] ?: media.queryTrashState(photo.uri).getOrNull()) == MediaTrashState.TRASHED
+                                else -> {
+                                    suspend fun applyOne() = if (destination == null) media.deleteLegacyPhoto(photo)
+                                        else media.movePhotoToAlbum(photo, destination)
+                                    val result = applyOne()
+                                    if (!modern && result is MediaOperationResult.PermissionRequired) {
+                                        if (!authorize(result)) error("已取消授权")
+                                        applyOne() == MediaOperationResult.Success
+                                    } else result == MediaOperationResult.Success
+                                }
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { if (e.message == "已取消授权") throw e else false }
+                        if (ok) completed.add(photo.id)
+                        progress = "已完成 ${completed.size} / ${targets.size}"
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { problem = e.message ?: "操作中断" }
+            finally {
+                media.invalidateAlbums()
+                if (!copy) {
+                    photos = photos.filterNot { it.id in completed }
+                    totalCount = (totalCount - completed.size).coerceAtLeast(photos.size)
+                }
+                selected = selected - completed
+                selecting = selected.isNotEmpty()
+                message = listOfNotNull(problem, "完成 ${completed.size} 张",
+                    "未处理 ${selected.size} 张，已保留选择".takeIf { selecting }).joinToString(" · ")
+                busy = false
+                progress = ""
+            }
+        }
+    }
+
+    fun refresh() {
+        if (busy || selecting) return
         job?.cancel()
         endReached = false
         loading = false
@@ -61,7 +188,7 @@ internal class AlbumViewerViewModel(
         loadError = null
         val offset = if (reset) 0 else photos.size
         job = viewModelScope.launch {
-            media.loadPhotos(albumId, PAGE_SIZE, offset).onSuccess { page ->
+            page(if (reset) maxOf(PAGE_SIZE, photos.size.coerceAtMost(2000)) else PAGE_SIZE, offset).onSuccess { page ->
                 val merged = if (reset) page else (photos + page).distinctBy { it.id }
                 endReached = page.size < PAGE_SIZE || merged.size <= offset
                 photos = merged
@@ -115,6 +242,7 @@ internal class AlbumViewerViewModel(
     fun requestLaunched() { pendingIntent = null }
 
     fun permissionResult(granted: Boolean) {
+        authorization?.let { it.complete(granted); return }
         val op = pending ?: return
         pendingIntent = null
         pending = null

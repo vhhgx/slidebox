@@ -8,6 +8,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
@@ -53,7 +55,8 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AlbumViewerScreen(albumId: String, title: String, onBack: () -> Unit, onSort: () -> Unit) {
+fun AlbumViewerScreen(albumId: String, title: String, onBack: () -> Unit, onSort: () -> Unit, onSortSelection: (List<PhotoItem>) -> Unit,
+                      onSyncSelection: (List<PhotoItem>) -> Unit) {
     val app = LocalAppContainer.current
     val vm = androidx.lifecycle.viewmodel.compose.viewModel {
         AlbumViewerViewModel(albumId, app.mediaRepository, app.albumRepository)
@@ -91,17 +94,41 @@ fun AlbumViewerScreen(albumId: String, title: String, onBack: () -> Unit, onSort
         Column(Modifier.fillMaxSize().linearGridBackground().navigationBarsPadding()) {
             Row(Modifier.fillMaxWidth().statusBarsPadding().padding(18.dp, 8.dp, 18.dp, 14.dp),
                 Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
-                SlideAction(SlideIcons.Back, "返回", onClick = onBack)
-                SlideText(title, 18, 650, modifier = Modifier.weight(1f))
-                if (vm.photos.isNotEmpty() && !vm.busy) SlideText("滑动整理", 13, 600, LinearColors.AccentText,
-                    Modifier.clickable(onClick = onSort).padding(6.dp))
+                if (vm.selecting) {
+                    TextButton(enabled = !vm.busy, onClick = vm::clearSelection) { SlideText("取消") }
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                        SlideText("已选择 ${vm.selected.size} 张", 14, 650)
+                        val bytes = remember(vm.selected, vm.photos) { vm.photos.sumOf { if (it.id in vm.selected) it.size else 0L } }
+                        SlideText(bytesLabel(bytes), 11, color = LinearColors.TextMuted)
+                    }
+                    val all = vm.endReached && vm.selected.size == vm.photos.size
+                    TextButton(enabled = !vm.busy, onClick = { if (all) vm.selected = emptySet() else vm.selectAll() }) {
+                        SlideText(if (all) "全不选" else "全选")
+                    }
+                } else {
+                    SlideAction(SlideIcons.Back, "返回") { if (!vm.busy) onBack() }
+                    SlideText(title, 17, 650, modifier = Modifier.weight(1f))
+                    TextButton(enabled = !vm.busy && vm.photos.isNotEmpty(), onClick = { vm.selecting = true }) { SlideText("选择") }
+                }
             }
-            LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(), state = grid,
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyVerticalGrid(GridCells.Fixed(3), Modifier.weight(1f).dragSelection(grid, vm), state = grid,
+                contentPadding = PaddingValues(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 itemsIndexed(vm.photos, key = { _, photo -> photo.id }) { i, photo ->
-                    AsyncImage(photo.uri, photo.displayName, Modifier.aspectRatio(1f).clip(RoundedCornerShape(13.dp)).background(LinearColors.Divider)
-                        .clickable { index = i }, contentScale = ContentScale.Crop)
+                    val checked = photo.id in vm.selected
+                    Box(Modifier.aspectRatio(1f).clickable(enabled = !vm.busy) {
+                        if (!vm.dragging) { if (vm.selecting) vm.toggle(photo.id) else index = i }
+                    }) {
+                        PhotoThumbnail(photo.uri, photo.displayName, Modifier.fillMaxSize().padding(if (checked) 5.dp else 0.dp)
+                            .clip(RoundedCornerShape(5.dp)).background(LinearColors.Divider), 480, photo.dateModified)
+                        if (vm.selecting) {
+                            Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(23.dp)
+                                .background(if (checked) LinearColors.Accent else Color.Black.copy(alpha = .25f), CircleShape)
+                                .then(Modifier.border(1.5.dp, Color.White, CircleShape)), contentAlignment = Alignment.Center) {
+                                if (checked) Icon(SlideIcons.Check, "已选中", Modifier.size(16.dp), Color.White)
+                            }
+                        }
+                    }
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -114,6 +141,16 @@ fun AlbumViewerScreen(albumId: String, title: String, onBack: () -> Unit, onSort
                     }
                 }
             }
+            SelectionBar(vm, onSort, sortSelected = {
+                val choice = vm.photos.filter { it.id in vm.selected }
+                vm.clearSelection()
+                onSortSelection(choice)
+            }, syncSelected = {
+                val choice = vm.photos.filter { it.id in vm.selected }
+                if (choice.map { it.relativePath }.distinct().size != 1 || choice.firstOrNull()?.relativePath == null) {
+                    vm.message = "请先选择同一个相册中的照片"
+                } else onSyncSelection(choice)
+            })
         }
         if (index >= 0 && vm.photos.isNotEmpty()) {
             val close = {

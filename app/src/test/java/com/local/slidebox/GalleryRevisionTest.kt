@@ -1,10 +1,20 @@
 package com.local.slidebox
 
 import com.local.slidebox.data.sync.*
+import com.local.slidebox.ui.screen.rangeSelection
 import org.junit.Assert.*
 import org.junit.Test
 
 class GalleryRevisionTest {
+    @Test fun dragAcrossPageAndBackPreservesOlderSelection() {
+        val ids = (1L..260L).toList()
+        val previous = setOf(5L, 121L)
+        assertEquals(previous + (119L..126L).toList(), rangeSelection(previous, ids, 118, 125))
+        assertEquals(previous + 119L, rangeSelection(previous, ids, 118, 118))
+        assertEquals(setOf(5L), rangeSelection(previous, ids, 120, 110))
+        assertEquals(previous, rangeSelection(previous, ids, 120, -1))
+    }
+
     @Test fun existingCopyIsNotAnUploadAndStillRequiresConfirmation() {
         val rule = SyncRule("r", "a", "t", SyncTargetType.ALBUM, "Shots",
             "Pictures/Shots/", "Pictures/Shots/", null, "/Shots",

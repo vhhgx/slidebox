@@ -22,11 +22,12 @@ class SortViewModelFactory(
     private val albumRepository: AlbumRepository,
     private val sortHistoryRepository: SortHistoryRepository,
     private val sourceType: PhotoSourceType,
-    private val albumId: String?
+    private val albumId: String?,
+    private val picked: List<com.local.slidebox.data.model.PhotoItem> = emptyList()
 ) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         @Suppress("UNCHECKED_CAST")
-        return SortViewModel(mediaRepository, albumRepository, sortHistoryRepository, sourceType, albumId) as T
+        return SortViewModel(mediaRepository, albumRepository, sortHistoryRepository, sourceType, albumId, picked) as T
     }
 }
 

@@ -335,6 +335,30 @@ class MediaRepository(
             }
         }
 
+    suspend fun copyPhotoToAlbum(photo: PhotoItem, destination: AlbumItem): Boolean = withContext(Dispatchers.IO) {
+        val path = mediaDestinationPath(destination.relativePath) ?: return@withContext false
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.RELATIVE_PATH, path)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, photo.displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, photo.mimeType ?: resolver.getType(photo.uri) ?: "image/jpeg")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStoreHelper.imageCollection, values) ?: return@withContext false
+        var published = false
+        try {
+            val bytes = requireNotNull(resolver.openInputStream(photo.uri)).use { input ->
+                requireNotNull(resolver.openOutputStream(uri)).use { input.copyTo(it) }
+            }
+            check(bytes > 0 && bytes == photo.size)
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            published = resolver.update(uri, values, null, null) == 1
+            published
+        } finally {
+            if (!published) resolver.delete(uri, null, null)
+        }
+    }
+
     suspend fun movePhotoToAlbum(photo: PhotoItem, destination: AlbumItem): MediaOperationResult =
         withContext(Dispatchers.IO) {
             val path = mediaDestinationPath(destination.relativePath)

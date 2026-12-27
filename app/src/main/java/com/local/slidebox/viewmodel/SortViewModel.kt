@@ -134,7 +134,8 @@ class SortViewModel(
     private val albumRepository: AlbumRepository,
     private val sortHistoryRepository: SortHistoryRepository,
     initialSourceType: PhotoSourceType,
-    initialAlbumId: String?
+    initialAlbumId: String?,
+    private val picked: List<PhotoItem> = emptyList()
 ) : ViewModel() {
     private var activeSourceType: PhotoSourceType = initialSourceType
     private var activeAlbumId: String? = initialAlbumId
@@ -216,7 +217,7 @@ class SortViewModel(
                         PhotoSourceType.RECENT -> media.sumOf { it.photoCount }.coerceAtMost(MediaRepository.RECENT_LIMIT)
                         PhotoSourceType.ALL -> media.sumOf { it.photoCount }
                         PhotoSourceType.UNCATEGORIZED -> media.uncategorizedCount(targetPaths)
-                        PhotoSourceType.ALBUM -> media.firstOrNull { it.id == activeAlbumId }?.photoCount ?: 0
+                        PhotoSourceType.ALBUM -> if (activeAlbumId == "@selected") picked.size else media.firstOrNull { it.id == activeAlbumId }?.photoCount ?: 0
                     }
                     _uiState.update { it.copy(totalCount = count) }
                 }
@@ -225,7 +226,7 @@ class SortViewModel(
                         PhotoSourceType.RECENT -> mediaRepository.loadRecentPhotos()
                         PhotoSourceType.ALL -> mediaRepository.loadAllPhotos(offset = nextOffset)
                         PhotoSourceType.UNCATEGORIZED -> mediaRepository.loadUncategorizedPhotos(targetPaths, offset = nextOffset)
-                        PhotoSourceType.ALBUM -> mediaRepository.loadPhotos(activeAlbumId.orEmpty(), offset = nextOffset)
+                        PhotoSourceType.ALBUM -> if (activeAlbumId == "@selected") Result.success(picked) else mediaRepository.loadPhotos(activeAlbumId.orEmpty(), offset = nextOffset)
                     }.getOrThrow()
                     nextOffset += rows.size
                     val fresh = rows.filter { seen.add(it.id) }

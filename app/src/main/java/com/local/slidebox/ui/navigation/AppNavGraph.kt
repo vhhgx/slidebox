@@ -71,6 +71,8 @@ fun AppNavGraph(
 ) {
     LightSystemBarsEffect()
     val navController = rememberNavController()
+    var picked by remember { mutableStateOf(emptyList<com.local.slidebox.data.model.PhotoItem>()) }
+    var pendingPhotos by remember { mutableStateOf(emptyList<com.local.slidebox.data.model.PhotoItem>()) }
     val selectedTab = rememberSaveable { mutableStateOf(LinearBottomNavTab.HOME) }
     var shortcutAlbum by remember { mutableStateOf<AlbumItem?>(null) }
     val app = LocalAppContainer.current
@@ -120,6 +122,8 @@ fun AppNavGraph(
             onBack = { navController.popBackStack() },
             shortcutAlbum = if (settingsPage || accountsOnly) null else shortcutAlbum,
             onShortcutConsumed = { shortcutAlbum = null },
+            selectedPhotos = if (settingsPage || accountsOnly) emptyList() else pendingPhotos,
+            onPhotosConsumed = { pendingPhotos = emptyList() },
             onSafety = {
                 if (accountsOnly) navController.popBackStack(Routes.HOME, inclusive = false)
                 selectedTab.value = LinearBottomNavTab.SETTINGS
@@ -241,7 +245,19 @@ fun AppNavGraph(
                 albumId = id,
                 title = entry.arguments?.getString("title").orEmpty(),
                 onBack = { navController.popBackStack() },
-                onSort = { navController.navigate(sortRoute(PhotoSourceType.ALBUM, id)) }
+                onSyncSelection = { rows ->
+                    pendingPhotos = rows
+                    selectedTab.value = LinearBottomNavTab.SYNC
+                    navController.popBackStack()
+                },
+                onSortSelection = { rows ->
+                    picked = rows
+                    navController.navigate(sortRoute(PhotoSourceType.ALBUM, "@selected"))
+                },
+                onSort = {
+                    val source = PhotoSourceType.entries.firstOrNull { id == "@${it.name}" }
+                    navController.navigate(sortRoute(source ?: PhotoSourceType.ALBUM, id.takeIf { source == null }))
+                }
             )
         }
 
@@ -256,8 +272,9 @@ fun AppNavGraph(
             val albumId = entry.arguments?.getString("albumId")
             val vm: SortViewModel = viewModel(
                 key = "sort-${source.name}-$albumId",
-                factory = SortViewModelFactory(app.mediaRepository, app.albumRepository, app.sortHistoryRepository, source, albumId)
+                factory = SortViewModelFactory(app.mediaRepository, app.albumRepository, app.sortHistoryRepository, source, albumId, if (albumId == "@selected") picked else emptyList())
             )
+            LaunchedEffect(vm) { picked = emptyList() }
             val state by vm.uiState.collectAsState()
             SortScreen(
                 state = state,

@@ -53,7 +53,7 @@ class AlbumTrashUiTest {
             compose.runOnUiThread { compose.activity.enableEdgeToEdge() }
             compose.setContent {
                 CompositionLocalProvider(LocalAppContainer provides app) {
-                    AlbumViewerScreen(path, "测试相册", {}, {})
+                    AlbumViewerScreen(path, "测试相册", {}, {}, {}, {})
                 }
             }
             compose.waitUntil(12_000) {
