@@ -1,6 +1,7 @@
 package com.local.slidebox.data.db
 
 import androidx.room.Dao
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import androidx.room.Query
@@ -16,9 +17,16 @@ data class ScreenshotItem(
     val tree: String = "",
     val account: String = "",
     val path: String = "",
-    val message: String = ""
+    val message: String = "",
+    @ColumnInfo(defaultValue = "''") val category: String = "",
+    @ColumnInfo(defaultValue = "''") val source: String = "",
+    @ColumnInfo(defaultValue = "0") val handled: Long = 0,
+    @ColumnInfo(defaultValue = "0") val due: Long = 0
 ) {
     companion object {
+        const val MOVE = "move"
+        const val MOVED = "moved"
+        const val CLEAN = "clean"
         const val PENDING = "pending"
         const val KEPT = "kept"
         const val FAILED = "failed"
@@ -29,6 +37,12 @@ data class ScreenshotItem(
 
 @Dao
 interface ScreenshotDao {
+    @Query("SELECT * FROM screenshot_items ORDER BY handled DESC, added DESC, mediaId DESC")
+    fun timeline(): Flow<List<ScreenshotItem>>
+
+    @Query("SELECT COUNT(*) FROM screenshot_items WHERE status='clean' AND due <= :now AND due > :last")
+    suspend fun dueCount(last: Long, now: Long): Int
+
     @Query("SELECT * FROM screenshot_items WHERE status = 'pending' ORDER BY added DESC")
     fun pending(): Flow<List<ScreenshotItem>>
 
@@ -47,6 +61,6 @@ interface ScreenshotDao {
     @Upsert
     suspend fun save(item: ScreenshotItem)
 
-    @Query("DELETE FROM screenshot_items WHERE status != 'pending' AND added < :cutoff")
+    @Query("DELETE FROM screenshot_items WHERE status IN ('failed','kept') AND added < :cutoff AND handled < :cutoff")
     suspend fun trim(cutoff: Long)
 }

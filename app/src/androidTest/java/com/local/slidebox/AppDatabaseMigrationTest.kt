@@ -31,22 +31,22 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun migratesFromVersion2ToVersion10() {
+    fun migratesFromVersion2ToVersion11() {
         migrateAndAssert(startVersion = 2, createSchema = ::createVersion2Schema)
     }
 
     @Test
-    fun migratesFromVersion1ToVersion10() {
+    fun migratesFromVersion1ToVersion11() {
         migrateAndAssert(startVersion = 1, createSchema = ::createVersion1Schema)
     }
 
     @Test
-    fun migratesFromVersion7ToVersion10() {
+    fun migratesFromVersion7ToVersion11() {
         migrateAndAssert(startVersion = 7, createSchema = ::createVersion7Schema)
     }
 
     @Test
-    fun migratesFromVersion8ToVersion10() {
+    fun migratesFromVersion8ToVersion11() {
         migrateAndAssert(8) { db ->
             createVersion7Schema(db)
             AppDatabase.MIGRATION_7_8.migrate(db)
@@ -75,7 +75,7 @@ class AppDatabaseMigrationTest {
             helper.writableDatabase
         }
 
-        openHelper(version = 10, onUpgrade = { db, oldVersion, newVersion ->
+        openHelper(version = 11, onUpgrade = { db, oldVersion, newVersion ->
             if (oldVersion < 2) AppDatabase.MIGRATION_1_2.migrate(db)
             if (oldVersion < 3) AppDatabase.MIGRATION_2_3.migrate(db)
             if (oldVersion < 4) AppDatabase.MIGRATION_3_4.migrate(db)
@@ -85,10 +85,12 @@ class AppDatabaseMigrationTest {
             if (oldVersion < 8) AppDatabase.MIGRATION_7_8.migrate(db)
             if (oldVersion < 9) AppDatabase.MIGRATION_8_9.migrate(db)
             if (oldVersion < 10) AppDatabase.MIGRATION_9_10.migrate(db)
-            assertEquals(10, newVersion)
+            if (oldVersion < 11) AppDatabase.MIGRATION_10_11.migrate(db)
+            assertEquals(11, newVersion)
         }).use { helper ->
             val db = helper.writableDatabase
-            assertEquals(10, db.version)
+            assertEquals(11, db.version)
+            assertTrue(columnExists(db, "screenshot_items", "handled"))
             assertTrue(columnExists(db, "sync_rules", "optionsJson"))
             assertTrue(!indexIsUnique(db, "sync_rules", "index_sync_rules_accountId_targetId"))
             if (startVersion == 9) {
