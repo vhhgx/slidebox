@@ -47,7 +47,9 @@ data class SyncOperation(
     val destinationSize: Long? = null,
     val destinationModifiedAt: Long? = null,
     val conflictPath: String? = null,
-    val replacedAlbumKey: String? = null
+    val replacedAlbumKey: String? = null,
+    val matchingRemoteHash: String? = null,
+    val previewUri: String? = null
 )
 
 data class SyncSkipItem(val ruleId: String, val path: String, val size: Long, val reason: String)
@@ -56,7 +58,7 @@ data class SyncSkipItem(val ruleId: String, val path: String, val size: Long, va
  * MediaStore identity from the original outbound album scan, including skipped photos.
  * Used only in memory while a preview is open. A reused filename must not inherit approval.
  */
-data class ReviewedAlbum(val idsByName: Map<String, Long>) {
+data class ReviewedAlbum(val idsByName: Map<String, Long>, val selectedOnly: Boolean = false) {
     internal fun matches(current: Map<String, Long>): Boolean =
         idsByName.all { (name, id) -> current[name] == id }
 }
@@ -124,7 +126,7 @@ object SyncPlanSummarizer {
         var conflicts = 0
         operations.forEach { operation ->
             when (operation.type) {
-                SyncOperationType.UPLOAD_LOCAL_TO_REMOTE -> uploads++
+                SyncOperationType.UPLOAD_LOCAL_TO_REMOTE -> if (operation.matchingRemoteHash == null) uploads++
                 SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL -> downloads++
                 SyncOperationType.TRASH_LOCAL -> localTrash++
                 SyncOperationType.TRASH_REMOTE -> remoteTrash++
@@ -669,6 +671,9 @@ object SyncPlanSafety {
                         type = SyncOperationType.TRASH_LOCAL,
                         riskType = SyncRiskType.SOURCE_TRASH,
                         destinationPath = null,
+                        matchingRemoteHash = null,
+                        destinationSize = null,
+                        destinationModifiedAt = null,
                         prerequisiteOperationIds = prerequisites
                     )
                 }

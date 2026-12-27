@@ -24,7 +24,7 @@ data class LiveTransfer(
 }
 
 internal val SyncOperation.transfer: Boolean get() =
-    type == SyncOperationType.UPLOAD_LOCAL_TO_REMOTE || type == SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL
+    matchingRemoteHash == null && (type == SyncOperationType.UPLOAD_LOCAL_TO_REMOTE || type == SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL)
 
 /** Counts bytes on the file streams. The UI never advances a timer to simulate progress. */
 internal class TransferMonitor {

@@ -52,6 +52,6 @@ object SyncPlanFingerprint {
         destinationSize?.toString().orEmpty(),
         destinationModifiedAt?.toString().orEmpty(),
         conflictPath.orEmpty(),
-        replacedAlbumKey.orEmpty()
+        replacedAlbumKey.orEmpty(), matchingRemoteHash.orEmpty()
     ).joinToString("\u0000")
 }

@@ -420,11 +420,12 @@ class SyncRepository(
     suspend fun previewSelection(
         selection: List<SyncRule>,
         policies: Map<String, SyncConflictPolicy>,
-        runAt: Long
+        runAt: Long,
+        scope: Map<String, ReviewedAlbum> = emptyMap()
     ): SyncPreview = withContext(Dispatchers.IO) {
         if (selection.isEmpty()) return@withContext SyncPreviewBuilder.failed(selection, "没有参与本次同步的规则")
         remoteFileCache.clear()
-        previewRules(selection, policies, runAt)
+        previewRules(selection, policies, runAt, scope)
     }
 
     suspend fun executeSelection(
@@ -1500,13 +1501,14 @@ class SyncRepository(
     private suspend fun previewRules(
         rules: List<SyncRule>,
         conflictPolicies: Map<String, SyncConflictPolicy> = emptyMap(),
-        runAt: Long = System.currentTimeMillis()
+        runAt: Long = System.currentTimeMillis(),
+        scope: Map<String, ReviewedAlbum> = emptyMap()
     ): SyncPreview {
         return try {
             val executionRules = resolveRulesForExecution(rules)
             SyncPreviewBuilder.fromPlan(
                 rules = rules,
-                plan = buildExecutionPlan(executionRules, conflictPolicies, runAt),
+                plan = buildExecutionPlan(executionRules, conflictPolicies, runAt, scope),
                 safetySettings = SyncSafetyPreferences.get(context),
                 conflictPolicies = conflictPolicies
             )
@@ -1621,7 +1623,7 @@ class SyncRepository(
                     }
                     // Exclude new captures before filters, collision naming and trash planning. Rebuild
                     // in the same order so additions cannot change a reviewed destination name.
-                    currentIds.forEach { (name, id) -> if (name !in batch.idsByName) deferredPhotos += id }
+                    if (!batch.selectedOnly) currentIds.forEach { (name, id) -> if (name !in batch.idsByName) deferredPhotos += id }
                     batch.idsByName.keys.associateWith { scanned.getValue(it) }
                 }
             } else scanned
@@ -1791,6 +1793,27 @@ class SyncRepository(
                             skip(entry.key, entry.size, if (complete) "已备份" else "目标已删除，不补传")
                             continue
                         }
+                        if (rule.movesPhotos) {
+                            val path = childRemotePath(rule.remotePath, uploadNames.getValue(entry.key))
+                            val prior = byPath[normalizeRemotePath(path)]
+                            if (prior != null) {
+                                if (cancelRequested.get() && syncInProgress.get()) error("同步已取消")
+                                val photo = requireNotNull(entry.photo)
+                                val digest = if (prior.size == entry.size) MoveContentCheck(
+                                    listOf(MoveRemoteFile(client, path)), entry.size
+                                ) { context.contentResolver.openInputStream(photo.uri) }.verifiedHash() else null
+                                if (digest == null) {
+                                    conflicts += SyncConflictItem(rule.id, rule.accountId, account.name, rule.targetId,
+                                        rule.targetName, entry.displayName, entry.key, SyncConflictPolicy.SKIP)
+                                    skip(entry.key, entry.size, "同名冲突或无法校验，双方原件均已保留")
+                                } else {
+                                    uploads += planUpload(rule, entry, path).copy(matchingRemoteHash = digest,
+                                        destinationSize = prior.size, destinationModifiedAt = prior.modifiedAt,
+                                        previewUri = photo.uri.toString())
+                                }
+                                continue
+                            }
+                        }
                         val source = SourceFile(entry.key, entry.size, entry.modifiedAt, entry.takenAt)
                         val dest = destinations.allocateUpload(source, uploadNames.getValue(entry.key)) { spare ->
                             val candidate = childRemotePath(rule.remotePath, spare)
@@ -1799,7 +1822,7 @@ class SyncRepository(
                         } ?: continue
                         uploads += planUpload(rule, entry, childRemotePath(rule.remotePath, dest.path)).copy(
                             conflictPath = dest.conflict, destinationSize = dest.replaced?.size,
-                            destinationModifiedAt = dest.replaced?.modified)
+                            destinationModifiedAt = dest.replaced?.modified, previewUri = entry.photo?.uri?.toString())
                     }
                     if (rule.mode.moving) uploadOperationsByRule[rule.id] = uploads
                     operations += uploads
@@ -3367,7 +3390,7 @@ class SyncRepository(
         suspend fun stop(reason: String, updateBanner: Boolean = true, more: List<String> = emptyList()): ManualState.Finished {
             val failure = notStarted(inputRules, reason, updateBanner, more)
             // A failed scoped retry must never expose an unscoped "retry" action.
-            return ManualState.Finished(if (manual?.failedUploadLogId == null) failure
+            return ManualState.Finished(if (manual?.failedUploadLogId == null && reviewedAlbums.values.none { it.selectedOnly }) failure
                 else failure.copy(recheckRuleIds = emptySet()))
         }
         if (!syncInProgress.compareAndSet(false, true)) {
@@ -3803,7 +3826,7 @@ class SyncRepository(
         operationResults: MutableList<SyncOperationResult>,
         onUploadedPhoto: ((PhotoItem) -> Unit)? = null
     ): SyncPlanSummary {
-        val copies = plan.operations.filter { it.ruleId == rule.id && it.transfer }
+        val copies = plan.operations.filter { it.ruleId == rule.id && (it.transfer || it.matchingRemoteHash != null) }
         if (copies.isEmpty()) return SyncPlanSummary()
         val inbound = rule.mode.inbound
         val tree = rule.localTreeUri?.takeIf { rule.targetType == SyncTargetType.LOCAL_DIRECTORY }
@@ -3849,6 +3872,13 @@ class SyncRepository(
                         check(plan.reviewedAlbums.getValue(rule.id).idsByName[src] == item?.id) {
                             "照片已被替换，请检查后重试"
                         }
+                        if (op.matchingRemoteHash != null) {
+                            check(rule.movesPhotos && photoHash(requireNotNull(item)) == op.matchingRemoteHash) {
+                                "待回收照片已变化，保留原图"
+                            }
+                            // The trash gate independently reads all remote copies again before authorizing removal.
+                            return SyncOperationResult(op, SyncOperationStatus.SUCCESS, "远端已有相同照片，未重复上传")
+                        }
                         uploadPhotoToRemote(rule, client, requireNotNull(item), dest, failures, plan, buffer, op.existingRemote())
                     }
                 }
@@ -3870,7 +3900,7 @@ class SyncRepository(
             }
             for (result in results) {
                 if (result.status == SyncOperationStatus.SUCCESS) {
-                    succeeded++
+                    if (result.operation.matchingRemoteHash == null) succeeded++
                     // Merge only verified transfers, on the parent coroutine and in plan order.
                     onUploadedPhoto?.invoke(photos.getValue(requireNotNull(result.operation.sourcePath)))
                 } else result.message?.let { errors += formatRuleError(rule, it) }
@@ -4474,6 +4504,7 @@ class SyncRepository(
             destinationPath = remotePath,
             displayName = localInfo.displayName,
             size = localInfo.size,
+            previewUri = localInfo.photo?.uri?.toString(),
             sourceModifiedAt = localInfo.modifiedAt
         )
 

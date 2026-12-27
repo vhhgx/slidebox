@@ -202,6 +202,26 @@ class BackupFlowTest {
         assertArrayEquals(source, remote.files["/qa/photo.png"])
     }
 
+    @Test fun onlySelectedIdenticalRemotePhotosCanEnterTheMovePlan() = runBlocking {
+        Assume.assumeTrue(Build.VERSION.SDK_INT >= 30)
+        val target = rule.copy(mode = SyncMode.PHONE_TO_REMOTE_MOVE)
+        db.syncRuleDao().upsert(target.toEntity())
+        val same = add("same.png")
+        val conflict = add("conflict.png")
+        add("outside.png")
+        fun bytes(item: PhotoItem) = requireNotNull(app.contentResolver.openInputStream(item.uri)).use { it.readBytes() }
+        remote.files["/qa/same.png"] = bytes(same)
+        remote.files["/qa/conflict.png"] = bytes(conflict).apply { this[0] = (this[0].toInt() xor 1).toByte() }
+        val chosen = ReviewedAlbum(listOf(same, conflict).associate { it.displayName to it.id }, selectedOnly = true)
+        val preview = repo.previewSelection(listOf(target), emptyMap(), 100L, mapOf(target.id to chosen))
+        assertTrue(preview.errors.toString(), preview.errors.isEmpty())
+        assertEquals(0, preview.summary.uploads)
+        assertEquals("same.png", preview.operations.single { it.type == SyncOperationType.TRASH_LOCAL }.sourcePath)
+        assertEquals("conflict.png", preview.conflictItems.single().displayName)
+        assertEquals(2, remote.files.size)
+        assertEquals(3, app.mediaRepository.scanAlbumForSync(path).getOrThrow().size)
+    }
+
     @Test fun takingScreenshotsWhileReviewingAMoveDoesNotExtendOrCancelIt() = runBlocking {
         Assume.assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@runBlocking
@@ -730,7 +750,7 @@ class BackupFlowTest {
         }
     }
 
-    private class MemoryRemote : RemoteFileClient {
+    internal class MemoryRemote : RemoteFileClient {
         val files = ConcurrentHashMap<String, ByteArray>()
         var stamp = 1_700_000_000_000L
         var fail: String? = null
