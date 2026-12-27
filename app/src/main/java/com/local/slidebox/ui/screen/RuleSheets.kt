@@ -89,7 +89,6 @@ internal fun RuleSheets(work: SyncWorkspace, state: SyncSettingsUiState, vm: Syn
             } finally { work.busy = false }
         }
     }
-    val photoMove = form.mode == SyncMode.PHONE_TO_REMOTE_MOVE && form.target?.type == SyncTargetType.ALBUM
     fun preview() {
         if (check()) vm.previewDraft(form.draft())
     }
@@ -118,7 +117,7 @@ internal fun RuleSheets(work: SyncWorkspace, state: SyncSettingsUiState, vm: Syn
                 onPickAccount = { value, path -> form.selectAccount(value, path); work.pop() }, onClose = work::close)
         } else LaunchedEffect(Unit) { work.pop(); work.newAccount() }
         Panel.DETAIL -> SlideSheet(if (original == null) "新建规则" else "规则详情", work::close, work.backOrNull(), dock = {
-            SlideButton(if (photoMove) "上传并回收" else "立刻同步", primary = false, enabled = !busy) {
+            SlideButton("立刻同步", primary = false, enabled = !busy) {
                 if (check()) {
                     if (original == null || form.draft().asRule(original) != original || form.residentOverride != null)
                         work.push(Panel.SAVE_RUN)
@@ -175,10 +174,8 @@ internal fun RuleSheets(work: SyncWorkspace, state: SyncSettingsUiState, vm: Syn
         Panel.POLICY -> PolicySheet(work, state.syncSafetySettings, busy, ::preview, safety)
         Panel.SORT -> SortSheet(work)
         Panel.EXTRAS -> ExtraSheet(work)
-        Panel.SAVE_RUN -> ConfirmAction("保存并同步", if (photoMove)
-            "保存后立即上传。只有上传校验成功的手机原图会进入系统回收站。"
-            else "「${form.name}」有未保存的配置。保存后将按新规则开始同步。",
-            if (photoMove) "保存、上传并回收" else "保存并同步", work, false) { save(true) }
+        Panel.SAVE_RUN -> ConfirmAction("保存并同步", "「${form.name}」有未保存的配置。保存后将按新规则扫描文件。",
+            "保存并扫描", work, false) { save(true) }
         Panel.ARCHIVE -> if (original != null) ConfirmAction("存档规则", "暂停「${original.displayName}」并保留已保存的配置和两端文件。可在同步设置中恢复。",
             "存档规则", work, false) { vm.archive(original, true); work.close() }
         Panel.MANAGE_ARCHIVE -> if (original != null) SlideSheet("已存档规则", work::close) {
@@ -222,7 +219,9 @@ private fun RuleBasics(work: SyncWorkspace, state: SyncSettingsUiState) {
         SlideLabel("同步方向")
         OptionWrap {
             listOf(SyncMode.PHONE_TO_REMOTE_BACKUP, SyncMode.REMOTE_TO_PHONE_BACKUP, SyncMode.TWO_WAY,
-                SyncMode.PHONE_TO_REMOTE_MOVE, SyncMode.REMOTE_TO_PHONE_MOVE).forEach { mode ->
+                SyncMode.PHONE_TO_REMOTE_MOVE, SyncMode.REMOTE_TO_PHONE_MOVE)
+
+                .forEach { mode ->
                 OptionChip(mode.direction, form.mode == mode) {
                     if (mode != SyncMode.PHONE_TO_REMOTE_BACKUP && edit.encryptionKey.isNotBlank()) {
                         work.inlineError = "切换方向前，请在高级选项中保存恢复密钥并关闭加密备份"
@@ -234,9 +233,7 @@ private fun RuleBasics(work: SyncWorkspace, state: SyncSettingsUiState) {
             }
         }
         when (form.mode) {
-            SyncMode.PHONE_TO_REMOTE_MOVE -> SlideNotice(
-                if (form.target?.type == SyncTargetType.LOCAL_DIRECTORY) "手动上传并校验后，源文件将移入手机目录的同步回收站。"
-                else "点「上传并回收」后，校验成功的手机原图将移入系统回收站。要保留原图，请选「手机 → 远端」。", true)
+            SyncMode.PHONE_TO_REMOTE_MOVE -> SlideNotice(if (form.target?.type == SyncTargetType.ALBUM) "新增照片上传后，和远端已有的相同照片一起校验。仅将内容一致的原图移入系统回收站。" else "上传并校验后，源文件将移入手机目录的同步回收站。", true)
             SyncMode.REMOTE_TO_PHONE_MOVE -> SlideNotice("手动下载并校验后，源文件将移入远端回收目录。", true)
             SyncMode.PHONE_TO_REMOTE_BACKUP -> Hint("备份到远端，保留手机原文件。")
             SyncMode.REMOTE_TO_PHONE_BACKUP -> Hint("下载到手机，保留远端原文件。")

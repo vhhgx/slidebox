@@ -107,7 +107,7 @@ class SyncSettingsViewModel(
                         is ManualState.Running -> state.copy(isSyncing = true, reviewingConfirmedFiles = stage.checking,
                             syncStatusText = when {
                                 stage.retrying -> "正在重试失败项"
-                                stage.checking -> "正在复核文件"
+                                stage.checking -> "正在准备传输"
                                 else -> "正在准备同步"
                             }, lastSyncResult = null, syncPreview = null, error = null, message = null)
                         is ManualState.Review -> state.copy(isSyncing = false, reviewingConfirmedFiles = false,
@@ -224,11 +224,10 @@ class SyncSettingsViewModel(
         }
     }
 
-    fun startSync(rules: List<SyncRule>, failedUploadLogId: String? = null) {
+    fun startSync(selection: List<SyncRule>) {
+        val rules = selection.map { it.forManualSync() }
         if (_uiState.value.isSyncing) return
         if (rules.isEmpty()) return fail("没有可参与本次同步的规则")
-        val move = rules.singleOrNull()?.takeIf { it.movesPhotos }
-        if (failedUploadLogId != null && move == null) return fail("原同步规则已变化，未开始重试")
         invalidatePreviewRequest()
         manual.dismiss()
         val now = System.currentTimeMillis()
@@ -237,10 +236,19 @@ class SyncSettingsViewModel(
                 syncProgress = null, syncPreview = null, previewOnly = false, lastSyncResult = null,
                 conflictPolicies = emptyMap(), reviewingConfirmedFiles = false, error = null, message = null)
         }
-        manual.start(ManualRequest(rules, now, moveRuleId = move?.id, failedUploadLogId = failedUploadLogId))
+        manual.start(ManualRequest(rules, now))
     }
 
     fun syncAll() = startSync(_uiState.value.rules.batchRules())
+
+    fun previewPhotos(rule: SyncRule, photos: List<com.local.slidebox.data.model.PhotoItem>) {
+        val ids = photos.associate { it.displayName to it.id }
+        if (ids.isEmpty() || ids.size != photos.size || photos.any { it.relativePath != rule.localRelativePath } ||
+            !(rule.movesPhotos || rule.mode == SyncMode.PHONE_TO_REMOTE_BACKUP && rule.targetType == SyncTargetType.ALBUM))
+            return fail("照片来源或名称不明确，请在同一相册内重新选择")
+        requestPreview(listOf(rule), emptyMap(), false, System.currentTimeMillis(),
+            mapOf(rule.id to ReviewedAlbum(ids, selectedOnly = true)))
+    }
 
     fun previewDraft(draft: SyncRuleDraft) {
         val old = uiState.value.rules.find { it.id == draft.id }
@@ -262,12 +270,12 @@ class SyncSettingsViewModel(
     fun setConflictPolicy(key: String, policy: SyncConflictPolicy) {
         val state = uiState.value
         if (state.isSyncing || state.syncPreview == null) return
-        requestPreview(state.selection, state.conflictPolicies + (key to policy), state.previewOnly, state.runAt)
+        requestPreview(state.selection, state.conflictPolicies + (key to policy), state.previewOnly, state.runAt, state.syncPreview.reviewedAlbums.filterValues { it.selectedOnly })
     }
 
     private fun requestPreview(
         rules: List<SyncRule>, policies: Map<String, SyncConflictPolicy>,
-        previewOnly: Boolean, runAt: Long
+        previewOnly: Boolean, runAt: Long, scope: Map<String, ReviewedAlbum> = emptyMap()
     ) {
         invalidatePreviewRequest()
         manual.dismiss()
@@ -278,7 +286,7 @@ class SyncSettingsViewModel(
                 conflictPolicies = policies, error = null)
         }
         previewJob = viewModelScope.launch {
-            val preview = syncRepository.previewSelection(rules, policies, runAt)
+            val preview = syncRepository.previewSelection(rules, policies, runAt, scope)
             if (id != previewRequestId) return@launch
             previewJob = null
             _uiState.update { it.copy(syncPreview = preview, isSyncing = false, syncStatusText = null) }
@@ -294,7 +302,7 @@ class SyncSettingsViewModel(
         invalidatePreviewRequest()
         _uiState.update {
             it.copy(isSyncing = true, reviewingConfirmedFiles = true, syncProgress = null,
-                syncStatusText = "正在复核文件", syncPreview = null, error = null, message = null)
+                syncStatusText = "正在准备传输", syncPreview = null, error = null, message = null)
         }
         manual.start(ManualRequest(state.selection, state.runAt, state.conflictPolicies, preview, approval))
     }
@@ -574,7 +582,7 @@ class SyncSettingsViewModel(
                 isLoading = false,
                 accounts = snapshot.accounts,
                 targets = snapshot.targets,
-                rules = snapshot.rules
+                rules = snapshot.rules.map { rule -> rule.forManualSync() }
             )
         }
     }

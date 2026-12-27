@@ -247,7 +247,7 @@ private fun SecuritySheet(work: SyncWorkspace, access: SyncAccess, value: SyncAd
                 OptionChip("$n 个文件", n == value.workers) { change { it.copy(workers = n) } }
             }
         }
-        Hint("相册移至远端及单向备份可同时传输多个文件。覆盖和有先后顺序的操作会逐项执行。下次同步生效。")
+        Hint("单向备份可同时传输多个文件。覆盖和有先后顺序的操作会逐项执行。下次同步生效。")
         SlideGroup {
             SlideRow("导出脱敏诊断包", "自动隐藏服务器地址、账号与密钥", SlideIcons.Archive, enabled = !work.busy) {
                 access.pickingFile = true

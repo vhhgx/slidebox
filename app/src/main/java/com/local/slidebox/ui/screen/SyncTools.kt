@@ -33,13 +33,13 @@ internal fun SyncTools(
     active: Boolean, live: LiveTransfer?, back: () -> Unit
 ) {
     val page = work.page
-    val trash = remember(state.trashRecords) { state.trashRecords.filter { it.isActiveTrash() } }
+    val trash = remember(state.trashRecords) { state.trashRecords.filter { it.isActiveTrash() && it.sideValue() != SyncTrashSide.LOCAL_MEDIA } }
     val archived = remember(state.rules) { state.rules.filter { it.options.archived } }
     var selected by remember(page) { mutableStateOf<SyncTrashRecordEntity?>(null) }
     var purge by remember(page) { mutableStateOf(false) }
     var expired by remember(page) { mutableStateOf(false) }
     val title = when (page) {
-        SyncPage.TRASH -> "同步回收站"
+        SyncPage.TRASH -> "目录与远端回收站"
         SyncPage.LOGS -> "同步记录"
         else -> "已存档规则"
     }
@@ -200,13 +200,6 @@ private fun LogDetails(log: SyncLogEntity, state: SyncSettingsUiState, vm: SyncS
     val pending = log.pendingAuthorization > 0 && !log.pendingAuthorizationResolved
     val directTrash = pending && rememberMediaManagement()
     val failed = failures.isNotEmpty() || other.any { it.status == SyncOperationStatus.SKIPPED.name }
-    val failedUploads = failures.filter { it.operationType == SyncOperationType.UPLOAD_LOCAL_TO_REMOTE.name }
-    val id = failedUploads.map { it.ruleId }.distinct().singleOrNull()
-    val moveRule = state.rules.find { it.id == id && it.movesPhotos && !it.options.archived && !it.options.invalid &&
-        it.accountId == log.accountId && it.targetId == log.targetId }
-    val superseded = moveRule != null && state.recentLogs.firstOrNull {
-        it.accountId == log.accountId && it.targetId == log.targetId && (it.uploads > 0 || it.id == log.id)
-    }?.id != log.id
     val retained = remember(failures, other) {
         val skipped = other.asSequence().filter { it.operationType == SyncOperationType.TRASH_LOCAL.name &&
             it.status == SyncOperationStatus.SKIPPED.name }.map { it.targetId to it.displayName }.toSet()
@@ -217,13 +210,11 @@ private fun LogDetails(log: SyncLogEntity, state: SyncSettingsUiState, vm: SyncS
         val action = when {
             directTrash -> "核验并回收原图"
             pending -> "继续授权"
-            moveRule != null -> "重试 ${failedUploads.size} 张"
             else -> "检查可重试项"
         }
-        if (pending || failed && !superseded) SlideButton(action, Modifier.weight(1f), danger = directTrash, enabled = !state.isSyncing) {
+        if (pending || failed) SlideButton(action, Modifier.weight(1f), danger = directTrash, enabled = !state.isSyncing) {
             when {
                 pending -> { vm.clearSyncLogDetails(); vm.resumePendingAuthorization(log) }
-                moveRule != null -> { vm.clearSyncLogDetails(); vm.startSync(listOf(moveRule), log.id) }
                 else -> vm.prepareRetryPlanFromLog(log)
             }
         } else SlideButton("完成", Modifier.weight(1f), onClick = vm::clearSyncLogDetails)
@@ -244,13 +235,9 @@ private fun LogDetails(log: SyncLogEntity, state: SyncSettingsUiState, vm: SyncS
                 }
             }
             itemsIndexed(failures, key = { _, it -> it.id }) { i, detail ->
-                ToolRow(i, failures.size) { SyncFailureRow(detail) }
+                ToolRow(i, failures.size) { SyncFailureRow(detail, state.rules.firstOrNull { it.id == detail.ruleId }) }
             }
             if (log.failedRun) item { SyncNotificationSetting(onlyIfOff = true) }
-            if (!pending && moveRule != null) item {
-                Hint(if (superseded) "这条规则已有新的上传记录，请查看最新结果。"
-                    else "只重试本次上传失败的照片，校验成功后回收对应原图。新增照片留到下次同步。")
-            }
             if (failures.isNotEmpty() && other.isNotEmpty()) item {
                 SlideRow("其他操作 · ${other.size} 项", if (expanded) "收起" else "展开成功、跳过与待处理的明细") {
                     expanded = !expanded
@@ -266,8 +253,10 @@ private fun LogDetails(log: SyncLogEntity, state: SyncSettingsUiState, vm: SyncS
                         SyncOperationStatus.PENDING_AUTHORIZATION.name -> "待授权"
                         else -> "已取消"
                     }
-                    SlideRow(detail.displayName, listOfNotNull(type, status, syncErrorDetail(detail.message)).joinToString(" · "),
-                        fileIcon(detail.displayName))
+                    Row(Modifier.padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        HistoryThumbnail(detail, state.rules.firstOrNull { it.id == detail.ruleId })
+                        SlideRow(detail.displayName, listOfNotNull(type, status, syncErrorDetail(detail.message)).joinToString(" · "))
+                    }
                 }
             }
         }
@@ -275,7 +264,30 @@ private fun LogDetails(log: SyncLogEntity, state: SyncSettingsUiState, vm: SyncS
 }
 
 @Composable
-internal fun SyncFailureRow(detail: com.local.slidebox.data.db.SyncLogDetailEntity) {
+private fun HistoryThumbnail(detail: com.local.slidebox.data.db.SyncLogDetailEntity, rule: SyncRule?) {
+    if (rule?.targetType != SyncTargetType.ALBUM || rule.targetId != detail.targetId) return
+    val path = rule.localRelativePath ?: return
+    val context = LocalContext.current
+    val uri by produceState<String?>(null, detail.id, path) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val collection = com.local.slidebox.util.MediaStoreHelper.imageCollection
+            runCatching {
+                context.contentResolver.query(collection, arrayOf("_id", "date_modified"),
+                    "relative_path = ? AND _display_name = ? AND _size = ?",
+                    arrayOf(path, detail.displayName, detail.size.toString()), null)?.use { c ->
+                    if (c.count != 1 || !c.moveToFirst()) null
+                    else if (detail.sourceModifiedAt != null && detail.operationType == SyncOperationType.UPLOAD_LOCAL_TO_REMOTE.name &&
+                        detail.sourceModifiedAt != c.getLong(1)) null
+                    else android.content.ContentUris.withAppendedId(collection, c.getLong(0)).toString()
+                }
+            }.getOrNull()
+        }
+    }
+    uri?.let { SyncThumbnail(it, detail.displayName) }
+}
+
+@Composable
+internal fun SyncFailureRow(detail: com.local.slidebox.data.db.SyncLogDetailEntity, rule: SyncRule? = null) {
     var expanded by remember(detail.id) { mutableStateOf(false) }
     val type = SyncOperationType.entries.firstOrNull { it.name == detail.operationType }?.displayLabel() ?: "操作"
     val name = readableSyncName(detail.displayName)
@@ -283,6 +295,7 @@ internal fun SyncFailureRow(detail: com.local.slidebox.data.db.SyncLogDetailEnti
     Column(Modifier.fillMaxWidth().clickable(role = Role.Button) { expanded = !expanded }.padding(13.dp, 11.dp),
         Arrangement.spacedBy(5.dp)) {
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+            HistoryThumbnail(detail, rule)
             SlideText(name, 12.5, 650, modifier = Modifier.weight(1f), lines = 2)
             SlideText(bytesLabel(detail.size), 11, color = Ink.TextMuted)
         }

@@ -37,7 +37,8 @@ internal enum class PreviewGroup(val title: String) {
 
 internal data class PreviewEntry(
     val name: String, val size: Long, val note: String, val group: PreviewGroup, val ruleId: String,
-    val conflict: SyncConflictItem? = null, val risky: Boolean = false, val destination: String? = null
+    val conflict: SyncConflictItem? = null, val risky: Boolean = false, val destination: String? = null,
+    val uri: String? = null
 )
 
 /** A conflict marker is interactive metadata, never an extra transfer. */
@@ -46,6 +47,7 @@ internal fun SyncPreview.entries(rules: List<SyncRule>): List<PreviewEntry> {
     val conflicts = conflictItems.associateByTo(linkedMapOf()) { it.selectionKey }
     val entries = ArrayList<PreviewEntry>(operations.size + skippedFiles.size)
     operations.forEach { op ->
+        if (op.matchingRemoteHash != null) return@forEach
         val group = when (op.type) {
             SyncOperationType.UPLOAD_LOCAL_TO_REMOTE -> PreviewGroup.UP
             SyncOperationType.DOWNLOAD_REMOTE_TO_LOCAL -> PreviewGroup.DOWN
@@ -71,11 +73,15 @@ internal fun SyncPreview.entries(rules: List<SyncRule>): List<PreviewEntry> {
                 (if (target?.substringAfterLast('/') == op.displayName) target.substringBeforeLast('/') + "/" else target.orEmpty())
         }
         entries += PreviewEntry(op.displayName, op.size, note, group, op.ruleId, conflict,
-            group == PreviewGroup.TRASH || replace, target ?: source)
+            group == PreviewGroup.TRASH || replace, target ?: source, op.previewUri)
     }
     skippedFiles.forEach { skip ->
         val conflict = conflicts.remove(SyncConflictSelection.key(skip.ruleId, skip.path))
-        entries += PreviewEntry(skip.path, skip.size, skip.reason, PreviewGroup.SKIP, skip.ruleId, conflict)
+        val uri = reviewedAlbums[skip.ruleId]?.idsByName?.get(skip.path)?.let {
+            android.content.ContentUris.withAppendedId(com.local.slidebox.util.MediaStoreHelper.imageCollection, it).toString()
+        }
+        entries += PreviewEntry(skip.path, skip.size, skip.reason, PreviewGroup.SKIP, skip.ruleId,
+            conflict?.takeUnless { byId[skip.ruleId]?.movesPhotos == true }, uri = uri)
     }
     conflicts.values.forEach { conflict ->
         entries += PreviewEntry(conflict.displayName, -1, "同名冲突 · ${conflict.policy.title}", PreviewGroup.SKIP,
@@ -114,8 +120,8 @@ internal fun SyncPreview.reviewedPhotoMoves(rules: List<SyncRule>): List<SyncOpe
 }
 
 @Composable
-internal fun SyncPreviewScreen(preview: SyncPreview, state: SyncSettingsUiState, vm: SyncSettingsViewModel,
-                               work: SyncWorkspace, review: () -> Unit) {
+internal fun SyncPreviewScreen(preview: SyncPreview, state: SyncSettingsUiState,
+                               work: SyncWorkspace, backToSummary: () -> Unit) {
     val rules = state.selection
     val scope = rules.singleOrNull()?.displayName ?: "全部 ${rules.size} 规则"
     val names = remember(rules) { rules.associate { it.id to it.displayName } }
@@ -152,7 +158,7 @@ internal fun SyncPreviewScreen(preview: SyncPreview, state: SyncSettingsUiState,
         }
     }
     Column(Modifier.fillMaxSize()) {
-        SyncSubHeader(if (state.previewOnly) "规则预览" else if (preview.conflictItems.isNotEmpty()) "处理同名文件" else "确认文件变更", vm::clearSyncPreview) {
+        SyncSubHeader(if (state.previewOnly) "规则预览" else if (preview.conflictItems.isNotEmpty()) "处理同名文件" else "文件明细", backToSummary) {
             SlideText(scope, 11, 600, Ink.AccentText,
                 Modifier.widthIn(max = 110.dp).background(Ink.AccentLight, CircleShape).padding(8.dp, 2.dp))
             SlideText(total, 11.5, 600, Ink.TextMuted)
@@ -190,9 +196,6 @@ internal fun SyncPreviewScreen(preview: SyncPreview, state: SyncSettingsUiState,
                     moved != null && (it.endsWith(SyncRuleHealthChecker.ALBUM_MOVE_WARNING) ||
                         it == preview.deletionGuard.warningText())
                 }.forEach { SlideNotice(it) }
-                if (!state.previewOnly && !state.isSyncing && preview.screenshotsToReview > 0) {
-                    ScreenshotReview(preview.screenshotsToReview, review)
-                }
                 if (data == null) Hint("正在整理明细…")
                 else if (rows.isEmpty() && preview.errors.isEmpty()) Hint("没有需要同步的文件。")
             }
@@ -200,7 +203,7 @@ internal fun SyncPreviewScreen(preview: SyncPreview, state: SyncSettingsUiState,
             else {
                 if (active.isNotEmpty()) {
                     item { Section(if (moved != null) "待上传 · ${moved.size} 张" else "待执行 · ${active.size} 项",
-                        if (preview.conflictItems.isNotEmpty()) "点按冲突行可改策略"
+                        if (rows.any { it.conflict != null }) "点按冲突行可改策略"
                         else if (moved != null) "校验成功后回收原图" else "按目标目录归档") }
                     previewRows(active, names, ::choose)
                 }
@@ -217,21 +220,8 @@ internal fun SyncPreviewScreen(preview: SyncPreview, state: SyncSettingsUiState,
                 SlideText(if (moved != null) "${moved.size} 张待上传" else "${active.size} 项待同步", 12.5, 650)
                 SlideText("预计 $total", 10.5, color = Ink.TextMuted)
             }
-            val back = state.previewOnly || preview.hasBlockingErrors() || active.isEmpty()
-            SlideButton(when {
-                data == null -> "正在整理明细…"
-                state.isSyncing -> "正在检查…"
-                back -> "返回调整"
-                moved != null -> "上传并回收"
-                risk -> "确认以上变更"
-                else -> "立刻执行同步"
-            }, Modifier.weight(1f), danger = risk && !back, enabled = !state.isSyncing && data != null) {
-                when {
-                    back -> vm.clearSyncPreview()
-                    risk -> vm.syncSelectedTarget(preview.deletionGuard.approval())
-                    else -> vm.syncSelectedTarget(null)
-                }
-            }
+            SlideButton(if (state.previewOnly) "返回调整" else "返回确认", Modifier.weight(1f),
+                enabled = !state.isSyncing, onClick = backToSummary)
         }
     }
 }
@@ -274,7 +264,8 @@ private fun LazyListScope.previewRows(rows: List<PreviewEntry>, names: Map<Strin
             Row(Modifier.fillMaxWidth().heightIn(min = 38.dp)
                 .alpha(if (row.group == PreviewGroup.SKIP && conflict == null) .72f else 1f).padding(10.dp,5.dp),
                 Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                Box(Modifier.size(21.dp).background(color.copy(.11f), RoundedCornerShape(6.dp)), Alignment.Center) {
+                if (row.uri != null) SyncThumbnail(row.uri, row.name)
+                else Box(Modifier.size(21.dp).background(color.copy(.11f), RoundedCornerShape(6.dp)), Alignment.Center) {
                     Icon(icon, null, Modifier.size(14.dp), color)
                 }
                 Column(Modifier.weight(1f), Arrangement.spacedBy(1.dp)) {
@@ -325,7 +316,7 @@ internal fun ConflictSheet(state: SyncSettingsUiState, work: SyncWorkspace, vm: 
 @Composable
 private fun ScreenshotReview(count: Int, review: () -> Unit) {
     SlideGroup {
-        SlideRow("$count 张截图已归档", "前往 AI 截图归档核对原图，回收需二次确认", SlideIcons.Ai, onClick = review)
+        SlideRow("$count 张截图已归档", "前往 AI 截图归档查看待处理原图", SlideIcons.Ai, onClick = review)
     }
 }
 
@@ -345,10 +336,6 @@ internal fun SyncResultSheet(result: SyncRunResult, vm: SyncSettingsViewModel, w
     val failures = remember(result) { result.operationResults.filter { it.status == SyncOperationStatus.FAILED } }
     val counts = remember(failures) { failures.failureCount() }
     val log = state.recentLogs.firstOrNull { it.id == result.logId }
-    val failedRuleId = failures.map { it.operation.ruleId }.distinct().singleOrNull()
-    val failedMove = state.rules.find { it.id == failedRuleId && it.movesPhotos && !it.options.archived &&
-        !it.options.invalid && result.accountId == it.accountId && result.targetId == it.targetId }
-    val blockedMove = state.rules.any { it.id in result.recheckRuleIds && it.movesPhotos }
     val title = when {
         blocked -> "同步未开始"
         cancelled -> "同步已取消"
@@ -365,7 +352,7 @@ internal fun SyncResultSheet(result: SyncRunResult, vm: SyncSettingsViewModel, w
             work.go(SyncPage.LOGS)
             if (log != null && counts != null) vm.openSyncLogDetails(log)
         }
-        if (blocked) SlideButton(if (blockedMove) "上传并回收" else "重新同步", Modifier.weight(1f), enabled = !state.isSyncing, onClick = vm::recheckSelection)
+        if (blocked) SlideButton("重新同步", Modifier.weight(1f), enabled = !state.isSyncing, onClick = vm::recheckSelection)
         else SlideButton("完成", Modifier.weight(1f), enabled = !state.isSyncing, onClick = vm::clearSyncResult)
     }) {
         Column(Modifier.fillMaxWidth().padding(6.dp,10.dp,6.dp,4.dp),
@@ -405,7 +392,7 @@ internal fun SyncResultSheet(result: SyncRunResult, vm: SyncSettingsViewModel, w
             SlideGroup {
                 failures.take(3).forEachIndexed { i, issue ->
                     if (i > 0) SlideDivider()
-                    SyncFailureRow(issue.toLogDetailEntity(result.logId ?: "recent", i))
+                    SyncFailureRow(issue.toLogDetailEntity(result.logId ?: "recent", i), state.rules.firstOrNull { it.id == issue.operation.ruleId })
                 }
             }
             if (failures.size > 3) Hint("另有 ${failures.size - 3} 项失败，详见同步记录。")
@@ -416,19 +403,10 @@ internal fun SyncResultSheet(result: SyncRunResult, vm: SyncSettingsViewModel, w
             message == result.message || message in raw || message.substringAfter("：") in raw ||
                 message.substringAfterLast("：") in raw
         }.take(4).toList().forEach { syncErrorDetail(it)?.let { error -> SlideNotice(error, true) } }
-        if (failedMove != null && result.logId != null && (counts?.uploads ?: 0) > 0) {
-            SlideGroup {
-                SlideRow("重试 ${counts?.uploads} 张", "仅重试失败项，校验后回收原图", SlideIcons.Refresh,
-                    enabled = !state.isSyncing) {
-                    vm.clearSyncResult()
-                    vm.startSync(listOf(failedMove), result.logId)
-                }
-            }
-        } else if (retry != null && retry.operations.isNotEmpty()) {
+        if (retry != null && retry.operations.isNotEmpty()) {
             SlideGroup {
                 if (cancelled || retry.needsFreshPreview(state.rules)) {
-                    val move = state.rules.any { it.movesPhotos && retry.operations.any { op -> op.ruleId == it.id } }
-                    SlideRow(if (move) "上传并回收" else "重新同步", if (move) "按当前规则上传，校验成功后回收原图" else "按当前规则同步剩余文件",
+                    SlideRow("重新同步", "按当前规则同步剩余文件",
                         SlideIcons.Refresh, enabled = !state.isSyncing) {
                         vm.syncRemaining(retry)
                     }

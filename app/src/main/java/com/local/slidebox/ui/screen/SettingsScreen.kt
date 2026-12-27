@@ -129,7 +129,7 @@ private fun PhotoAccessSheet(access: PhotoReadAccess, request: () -> Unit, setti
             }
         }
         Hint("开启后，删除单张照片只需在应用内确认，仍可从系统回收站恢复。")
-        SlideNotice("此权限对整个应用生效。应用可以修改和删除可访问的媒体。同步移至远端时，确认上传并回收后，校验成功的原图会直接进入系统回收站。")
+        SlideNotice("此权限对整个应用生效。应用可以修改和删除可访问的媒体。相册上传备份保留手机原图。")
         if (unavailable) SlideNotice("无法直接打开。请在系统设置中搜索「媒体管理应用」。", true)
     }
 }
@@ -193,7 +193,7 @@ private fun SafetyCard(
         Row(Modifier.fillMaxWidth().toggleable(enabled, role = Role.Switch) {
             onChange(settings.copy(deletionGuardEnabled = it))
         }, Arrangement.spacedBy(11.dp), Alignment.CenterVertically) {
-            PreferenceTitle(SlideIcons.Protection, "删除保护与回收", "批量删除前暂停，手动上传并回收原图除外")
+            PreferenceTitle(SlideIcons.Protection, "删除保护与回收", "达到数量或比例上限时暂停并提醒")
             SlideSwitch(enabled)
         }
         if (enabled) {
@@ -226,7 +226,7 @@ private fun SafetyCard(
         Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onTrash).padding(top = 11.dp),
             Arrangement.spacedBy(7.dp), Alignment.CenterVertically) {
             Icon(SlideIcons.Bin, null, Modifier.size(15.dp), Ink.TextMuted)
-            SlideText("同步回收站", 13, 500, Ink.SoftInk, Modifier.weight(1f))
+            SlideText("目录与远端回收站", 13, 500, Ink.SoftInk, Modifier.weight(1f))
             SlideText("$count 项", 12, 600, Ink.AccentText)
             Icon(SlideIcons.Chevron, null, Modifier.size(14.dp), Color(0xFFB4B4BA))
         }

@@ -302,9 +302,7 @@ internal fun PolicySheet(work: SyncWorkspace, safetySettings: SyncSafetySettings
             ConfigTile(policy.title, detail, on = form.policy == policy) { form.policy = policy }
         }
         SlideGroup {
-            SlideRow("全局批量删除保护", if (form.mode == SyncMode.PHONE_TO_REMOTE_MOVE && form.target?.type == SyncTargetType.ALBUM)
-                "手动上传并回收时只处理校验成功的原图，不重复确认"
-            else if (safetySettings.deletionGuardEnabled)
+            SlideRow("全局批量删除保护", if (safetySettings.deletionGuardEnabled)
                 "超过 ${safetySettings.maxDeleteCount} 项或 ${safetySettings.maxDeletePercent}% 时暂停 · 去设置修改"
             else "已关闭 · 去设置开启", SlideIcons.Shield, onClick = safety)
         }

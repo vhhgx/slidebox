@@ -82,7 +82,7 @@ internal class RuleEditor(
         original?.options?.invalid == true -> SyncRuleOptions(name = original.displayName,
             frequency = RuleFrequency.MANUAL, batch = false, propagate = false)
         original != null -> original.options.copy(name = original.displayName)
-        else -> SyncRuleOptions(name = initialTarget?.let { "${it.name}备份" }.orEmpty(),
+        else -> SyncRuleOptions(name = initialTarget?.let { "${it.name}" }.orEmpty(),
             filter = RuleFilter(if (initialTarget?.type == SyncTargetType.ALBUM) setOf(FileKind.IMAGE) else FileKind.entries.toSet()),
             propagate = false)
     })
@@ -111,7 +111,7 @@ internal class RuleEditor(
         if (target == null) {
             val f = options.filter
             options = options.copy(
-                name = options.name.ifBlank { "${value.name}备份" },
+                name = options.name.ifBlank { "${value.name}" },
                 filter = if (!f.active && value.type == SyncTargetType.ALBUM) f.copy(kinds = setOf(FileKind.IMAGE)) else f
             )
         }
@@ -197,11 +197,11 @@ internal class SyncWorkspace(accountsOnly: Boolean) {
 }
 
 internal val SyncMode.direction get() = when (this) {
-    SyncMode.PHONE_TO_REMOTE_BACKUP -> "手机 → 远端"
-    SyncMode.REMOTE_TO_PHONE_BACKUP -> "远端 → 手机"
+    SyncMode.PHONE_TO_REMOTE_BACKUP -> "备份到远端"
+    SyncMode.REMOTE_TO_PHONE_BACKUP -> "备份到手机"
     SyncMode.TWO_WAY -> "双向同步"
-    SyncMode.PHONE_TO_REMOTE_MOVE -> "移至远端"
-    SyncMode.REMOTE_TO_PHONE_MOVE -> "移至手机"
+    SyncMode.PHONE_TO_REMOTE_MOVE -> "手机 → 远端"
+    SyncMode.REMOTE_TO_PHONE_MOVE -> "远端 → 手机"
 }
 internal val SyncMode.symbol get() = when { this == SyncMode.TWO_WAY -> "↔"; inbound -> "←"; else -> "→" }
 

@@ -10,9 +10,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.IntentSenderRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
@@ -84,13 +81,14 @@ class SyncMoveUiTest {
         check(item.isEnabled && item.performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
 
-    @Test fun oneTapMoveKeepsNewScreenshotsOutOfTheTransferAndSystemRequest() = runMove(false)
+    @Test fun backupWaitsForConfirmationAndKeepsAllOriginals() = runMove(false)
 
-    @Test fun backgroundMoveShowsOneDisconnectedFileAndOnlyRequestsVerifiedPhotos() = runMove(true)
+    @Test fun parallelBackupShowsActiveFilesAndPreservesOriginalsAfterDisconnect() = runMove(true)
 
     private fun runMove(disconnect: Boolean) {
         val args = InstrumentationRegistry.getArguments()
-        assumeTrue(args.getString("slideboxLocalFixtures") == "true" && Build.VERSION.SDK_INT >= 30)
+        val memory = args.getString("slideboxMemory") == "true"
+        assumeTrue((memory || args.getString("slideboxLocalFixtures") == "true") && Build.VERSION.SDK_INT >= 30)
         val app = ApplicationProvider.getApplicationContext<PhotoSorterApp>()
         check(app.packageName.endsWith(".qa") && PermissionHelper.photoReadAccess(app) == PhotoReadAccess.FULL)
         val fixture = args.getString("slideboxSmbSample")?.let(UUID::fromString)
@@ -107,17 +105,15 @@ class SyncMoveUiTest {
         val path = "Pictures/MoveReview-$runId/"
         val db = Room.inMemoryDatabaseBuilder(app, AppDatabase::class.java).build()
         val target = SyncRule("review", "fixture", "album:$path", SyncTargetType.ALBUM, "Screenshots",
-            path, path, null, folder, SyncMode.PHONE_TO_REMOTE_MOVE, enabled = true, lastSyncAt = null,
+            path, path, null, folder, SyncMode.PHONE_TO_REMOTE_BACKUP, enabled = true, lastSyncAt = null,
             options = SyncRuleOptions(name = "截图"))
-        val client = RemoteClientFactory().create(SyncAccount("fixture", "测试服务器", SyncProtocol.SMB, "127.0.0.1",
+        val client = if (memory) BackupFlowTest.MemoryRemote() else RemoteClientFactory().create(SyncAccount("fixture", "测试服务器", SyncProtocol.SMB, "127.0.0.1",
             18710, "Demo", null, "qa", "qa", "/", 1, 1))
         val checked = java.util.concurrent.CopyOnWriteArrayList<String>()
         val exactLookups = java.util.concurrent.CopyOnWriteArrayList<String>()
         val fullListings = AtomicInteger()
         val blockRecheck = AtomicBoolean(true)
         val allowCheck = CompletableDeferred<Unit>()
-        val blockRemaining = AtomicBoolean(false)
-        val allowRemaining = CompletableDeferred<Unit>()
         val peak = AtomicInteger()
         val current = AtomicInteger()
         val allActive = CompletableDeferred<Unit>()
@@ -149,6 +145,12 @@ class SyncMoveUiTest {
                 val active = current.incrementAndGet()
                 peak.updateAndGet { maxOf(it, active) }
                 try {
+                    val prefix = if (memory && !allowUpload.isCompleted) {
+                        kotlinx.coroutines.delay(550)
+                        ByteArray((size * active / (limit + 1)).toInt()).also {
+                            java.io.DataInputStream(input).readFully(it)
+                        }
+                    } else ByteArray(0)
                     if (active == limit) allActive.complete(Unit)
                     withTimeout(120_000) { allowUpload.await() }
                     if (path.endsWith("/$brokenName") && failedAttempts.get() < 2) {
@@ -156,7 +158,8 @@ class SyncMoveUiTest {
                         input.read()
                         return Result.failure(java.net.SocketException("Broken pipe"))
                     }
-                    return client.upload(path, input, size)
+                    val stream = if (prefix.isEmpty()) input else java.io.SequenceInputStream(prefix.inputStream(), input)
+                    return client.upload(path, stream, size)
                 } finally { current.decrementAndGet() }
             }
             override suspend fun listFiles(path: String): Result<List<RemoteFileEntry>> {
@@ -170,7 +173,6 @@ class SyncMoveUiTest {
             override suspend fun fileEntries(paths: List<String>): Result<List<RemoteFileEntry>> {
                 checked.addAll(paths)
                 if (blockRecheck.getAndSet(false)) withTimeout(60_000) { allowCheck.await() }
-                if (blockRemaining.get()) withTimeout(60_000) { allowRemaining.await() }
                 return client.fileEntries(paths)
             }
         }
@@ -233,15 +235,11 @@ class SyncMoveUiTest {
                 vm = ViewModelProvider(activity, factory)[SyncSettingsViewModel::class.java]
                 activity.setContent {
                     CompositionLocalProvider(LocalAppContainer provides app) {
-                        val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
-                            vm.onTrashRequestResult(it.resultCode == android.app.Activity.RESULT_OK)
-                        }
                         Box(Modifier.fillMaxSize().linearGridBackground().navigationBarsPadding()) {
                             SyncSettingsScreen(vm, vm.uiState.collectAsState().value, active = true, settingsPage = false,
-                                onSubpage = {}, onScopedStorageRequest = { pending, respond ->
-                                    check(!requestSeen.getAndSet(true))
-                                    if (large || managed) launcher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
-                                    else respond(false)
+                                onSubpage = {}, onScopedStorageRequest = { _, respond ->
+                                    requestSeen.set(true)
+                                    respond(false)
                                 }, accountsOnly = false, photoReadAccess = PhotoReadAccess.FULL,
                                 onRequestPermission = {}, onOpenSettings = {}, onOpenScreenshots = {}, onBack = {},
                                 shortcutAlbum = null, onShortcutConsumed = {}, onSafety = {})
@@ -249,9 +247,10 @@ class SyncMoveUiTest {
                     }
                 }
             }
-            waitFor("上传并回收")
+            waitFor("立刻同步")
+            assertNull(node("上传并回收"))
             capture("start")
-            click("上传并回收")
+            click("立刻同步")
             waitFor("正在准备同步")
             runBlocking { withTimeout(20_000) { while (checked.isEmpty()) kotlinx.coroutines.delay(40) } }
             assertNull(node("同步预览"))
@@ -261,142 +260,92 @@ class SyncMoveUiTest {
             repeat(3) { addImage(count + it) }
             capture("checking")
             allowCheck.complete(Unit)
+            waitFor("确认同步")
+            waitFor("上传后保留手机原文件")
+            assertEquals(count, vm.uiState.value.syncPreview!!.summary.uploads)
+            assertEquals(0, vm.uiState.value.syncPreview!!.summary.localTrash)
+            assertTrue(runBlocking { client.listFiles(folder).getOrThrow() }.none { it.name.contains(runId.toString()) })
+            capture("confirmation")
+            click("开始同步")
             if (disconnect) {
                 runBlocking { withTimeout(25_000) { allActive.await() } }
                 assertEquals(limit, peak.get())
                 assertNotNull(app.activeTransfer)
                 assertEquals(limit, repo.liveTransfer.value?.activeBytes?.size)
                 assertNotice("Slidebox · 同步", progress = true)
+                if (memory) runBlocking {
+                    val live = withTimeout(5_000) {
+                        repo.liveTransfer.first { state -> state != null &&
+                            state.fileRates.values.count { it.bytesPerSecond > 0 } == limit }
+                    }!!
+                    assertTrue(live.percent in 1..99)
+                    val now = System.nanoTime()
+                    assertEquals(live.fileRates.values.sumOf { it.at(now) }, live.speedAt(now))
+                    assertNotNull(live.remainingSeconds(now))
+                }
+                val active = repo.liveTransfer.value!!.activeFiles
+                assertEquals(limit, active.size)
+                active.take(3).forEach { waitFor(it.displayName) }
+                waitFor("查看队列 ›")
                 capture("parallel")
+                click("查看队列 ›")
+                waitFor("实时同步队列")
+                click("关闭")
+                click("暂停")
+                waitFor("继续")
+                click("继续")
                 if (background) scenario.moveToState(Lifecycle.State.CREATED)
                 allowUpload.complete(Unit)
             }
-            val uploadedResult = runBlocking {
-                withTimeout(if (large) 720_000 else 45_000) {
-                    vm.uiState.first { it.lastSyncResult != null || requestSeen.get() }.lastSyncResult
-                }
+            val log = runBlocking {
+                withTimeout(if (large) 720_000 else 45_000) { repo.logs.first { it.isNotEmpty() }.single() }
             }
-            if (background) {
-                assertFalse(requestSeen.get())
-                assertNotNull(uploadedResult?.message, uploadedResult?.pendingTrashIntent)
-                assertEquals(successes, uploadedResult?.pendingTrashCount)
-                assertNull(app.activeTransfer)
-                assertNotice("上传失败 1 项 · 待确认回收")
-                scenario.moveToState(Lifecycle.State.RESUMED)
-            }
-            val end = SystemClock.elapsedRealtime() + 15_000
-            while (!requestSeen.get() && SystemClock.elapsedRealtime() < end) SystemClock.sleep(80)
-            assertTrue(uploadedResult?.message, requestSeen.get())
-            val result = runBlocking {
-                withTimeout(120_000) { vm.uiState.first { it.lastSyncResult?.pendingTrashIntent == null &&
-                    it.lastSyncResult != null } }.lastSyncResult!!
-            }
-            val expectedStatus = if (disconnect) SyncRunStatus.FAILED else if (managed) SyncRunStatus.COMPLETED else SyncRunStatus.ORIGINALS_KEPT
-            val trashed = if (managed) successes else 0
-            assertEquals(result.errors.take(2).toString(), expectedStatus, result.status)
-            if (disconnect) {
-                assertTrue(result.errors.any { it.contains("Broken pipe") })
-                assertEquals(1, result.operationResults.failureCount()?.uploads)
-                assertEquals(2, failedAttempts.get())
-                assertNotice("同步部分完成 · 上传失败 1 项")
-                android.util.Log.i("SlideboxMoveTest", "peak=${peak.get()} uploaded=$successes failed=1 trashed=$trashed " +
-                    "attempts=${failedAttempts.get()} deferred=${result.deferredPhotos} background=$background")
-            } else assertTrue(result.errors.isEmpty())
-            assertEquals(successes, result.summary.uploads)
-            val log = runBlocking { repo.logs.first().single() }
-            assertEquals(expectedStatus.name, log.status)
+            runBlocking { withTimeout(15_000) { vm.uiState.first { !it.isSyncing } } }
+            if (background) scenario.moveToState(Lifecycle.State.RESUMED)
+            assertFalse(requestSeen.get())
             assertEquals(successes, log.uploads)
+            assertEquals(0, log.localTrash)
             assertEquals(0, log.pendingAuthorization)
-            assertEquals(trashed, log.localTrash)
-            assertTrue(log.pendingAuthorizationResolved)
             assertEquals(0, fullListings.get())
             assertEquals(count, checked.size)
             assertEquals(added.take(count).map { "$folder/${it.displayName}" }.toSet(), checked.toSet())
             assertTrue(exactLookups.all { it in checked })
-            assertEquals(trashed, result.summary.localTrash)
             val originals = added.take(count).map { it.displayName }.toSet() - brokenName
-            val requests = result.operationResults.filter { it.operation.type == SyncOperationType.TRASH_LOCAL &&
-                it.status != SyncOperationStatus.SKIPPED }
-            assertEquals(originals, requests.map { it.operation.displayName }.toSet())
             val uploaded = runBlocking { client.listFiles(folder).getOrThrow() }.map { it.name }.filter { "$runId" in it }
             assertEquals(originals, uploaded.toSet())
             val visible = runBlocking { app.mediaRepository.scanAlbumForSync(path).getOrThrow() }
-            assertEquals(added.filterNot { managed && it.displayName in originals }.map { it.id }.toSet(), visible.map { it.id }.toSet())
+            assertEquals(added.map { it.id }.toSet(), visible.map { it.id }.toSet())
             if (disconnect) {
-                assertEquals(limit, peak.get())
+                assertEquals(SyncRunStatus.FAILED.name, log.status)
+                assertEquals(2, failedAttempts.get())
                 assertEquals(1, runBlocking { repo.failureCounts.first().getValue(log.id).failed })
                 assertTrue(log.message.orEmpty().contains("Broken pipe"))
                 assertArrayEquals(image, app.contentResolver.openInputStream(added[0].uri)!!.use { it.readBytes() })
-                assertFalse(runBlocking { client.listFiles(folder).getOrThrow() }.any { it.name == brokenName })
                 waitFor("同步部分完成")
-                if (!managed) waitFor("已取消回收，$successes 张原图仍在手机上")
                 waitFor("截图 · 2026-11-23 23:19:11")
                 capture("result")
-                if (!large) runBlocking {
-                    // Older versions replaced the real summary after Android's trash result.
-                    val legacy = "已核验系统回收状态，部分操作未完成"
-                    db.syncLogDao().insert(log.copy(message = legacy))
-                    withTimeout(5_000) { vm.uiState.first { it.recentLogs.firstOrNull()?.message == legacy } }
-                }
-                click("完成")
-                waitFor("上次同步 · 部分完成")
-                capture("banner")
                 click("失败详情")
                 waitFor("失败详情 · 1 项")
-                waitFor("重试 1 张")
-                waitFor("截图 · 2026-11-23 23:19:11")
-                capture("detail")
                 click("文件与错误详情 ▾")
                 waitFor("Broken pipe")
                 capture("expanded")
-                if (managed) {
-                    checked.clear()
-                    exactLookups.clear()
-                    requestSeen.set(false)
-                    blockRemaining.set(true)
-                    click("重试 1 张")
-                    waitFor("取消")
-                    assertNull(vm.uiState.value.syncPreview)
-                    allowRemaining.complete(Unit)
-                    waitFor("同步完成")
-                    waitFor("已上传 1 张照片")
-                    assertTrue(requestSeen.get())
-                    assertEquals(listOf("$folder/$brokenName"), checked.toList())
-                    assertEquals(listOf("$folder/$brokenName"), exactLookups.toList())
-                    assertEquals(0, fullListings.get())
-                    val logs = runBlocking { repo.logs.first() }
-                    assertEquals(2, logs.size)
-                    assertEquals(1, logs.first().uploads)
-                    assertEquals(1, logs.first().localTrash)
-                    assertEquals(SyncRunStatus.COMPLETED.name, logs.first().status)
-                    assertEquals(log.id, logs.last().id)
-                    assertEquals(SyncRunStatus.FAILED.name, logs.last().status)
-                    val untouched = runBlocking { app.mediaRepository.scanAlbumForSync(path).getOrThrow() }
-                    assertEquals(added.takeLast(3).map { it.id }.toSet(), untouched.map { it.id }.toSet())
-                    android.util.Log.i("SlideboxMoveTest", "retryTargets=${checked.size} verified=${exactLookups.size} " +
-                        "folderListings=${fullListings.get()} untouched=${untouched.size}")
-                    capture("retried")
-                    click("完成")
-                    waitFor("测试服务器 · 完成")
-                    capture("history")
-                    click("返回")
-                    waitFor("上传并回收")
-                    assertNull(node("失败详情"))
-                    capture("clean")
-                    click("同步记录")
-                } else click("关闭")
+                click("关闭")
                 waitFor("同步记录")
-                capture("logs")
-                return
+            } else {
+                assertEquals(SyncRunStatus.COMPLETED.name, log.status)
+                waitFor("立刻同步")
+                click("立刻同步")
+                waitFor("确认同步")
+                assertEquals(3, vm.uiState.value.syncPreview!!.summary.uploads)
+                click("查看文件明细")
+                waitFor("返回确认")
+                click("返回确认")
+                click("取消")
+                waitFor("立刻同步")
+                assertEquals(1, runBlocking { repo.logs.first().size })
+                assertFalse(requestSeen.get())
             }
-            waitFor(if (managed) "同步完成" else "已上传，原图已保留")
-            waitFor("已上传 $count 张照片")
-            capture("result")
-            click("查看记录")
-            waitFor("同步记录")
-            capture("logs")
         } finally {
-            allowRemaining.complete(Unit)
             allowCheck.complete(Unit)
             allowUpload.complete(Unit)
             if (app.activeTransfer != null) {

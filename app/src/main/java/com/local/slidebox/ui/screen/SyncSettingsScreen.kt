@@ -53,11 +53,16 @@ fun SyncSettingsScreen(
     val app = LocalAppContainer.current
     val live = if (active) vm.liveTransfer.collectAsState().value else null
     val tools = work.page in setOf(SyncPage.TRASH, SyncPage.LOGS, SyncPage.ARCHIVED)
-    val preview = state.syncPreview.takeIf { !settingsPage || tools }
+    val preview = state.syncPreview.takeIf { !accountsOnly && (!settingsPage || tools) }
+    var details by remember(state.runAt) { mutableStateOf(false) }
+    val fullPreview = preview != null && (state.previewOnly || details)
+    fun backFromDetails() {
+        if (state.previewOnly) vm.clearSyncPreview() else details = false
+    }
     // A request for Android permission does not mean the original has been trashed.
-    val trashCount = remember(state.trashRecords) { state.trashRecords.count { it.statusValue() == SyncTrashStatus.AVAILABLE } }
+    val trashCount = remember(state.trashRecords) { state.trashRecords.count { it.sideValue() != SyncTrashSide.LOCAL_MEDIA && it.statusValue() == SyncTrashStatus.AVAILABLE } }
     val message = state.error ?: state.message
-    if (active) SideEffect { onSubpage(tools || preview != null) }
+    if (active) SideEffect { onSubpage(tools || fullPreview) }
     val access = rememberSyncAccess(active, settingsPage)
     fun home() {
         if (accountsOnly) onBack() else work.go(SyncPage.RULES)
@@ -86,15 +91,12 @@ fun SyncSettingsScreen(
         if (active && live == null && work.panel == Panel.LIVE) work.pop()
     }
     BackHandler(active && (preview != null && work.panel != Panel.CONFLICT || work.panel == null && (tools || accountsOnly))) {
-        if (preview != null) vm.clearSyncPreview() else home()
+        if (fullPreview) backFromDetails() else if (preview != null) vm.clearSyncPreview() else home()
     }
     Box(Modifier.fillMaxSize().then(if (accountsOnly) Modifier.linearGridBackground().navigationBarsPadding() else Modifier)) {
         when {
             (!settingsPage || tools) && !access.open -> LockedSyncScreen(access, if (tools) ::home else onBack.takeIf { accountsOnly })
-            preview != null -> SyncPreviewScreen(preview, state, vm, work) {
-                vm.clearSyncPreview()
-                onOpenScreenshots()
-            }
+            fullPreview -> SyncPreviewScreen(preview, state, work, ::backFromDetails)
             tools -> SyncTools(work, state, vm, active, live, ::home)
             settingsPage -> SettingsScreen(photoReadAccess, state, trashCount, onRequestPermission, onOpenSettings,
                 onOpenScreenshots, { unlockThen { work.push(Panel.GLOBAL) } }, vm::setSyncSafetySettings,
@@ -134,13 +136,34 @@ fun SyncSettingsScreen(
         }
     }
     if (work.panel == null && (!settingsPage || tools) && state.lastSyncResult != null && state.lastSyncResult.pendingTrashIntent == null) {
-        SyncResultSheet(state.lastSyncResult, vm, work) {
+        val result = state.lastSyncResult
+        if (result.status == SyncRunStatus.COMPLETED && result.errors.isEmpty() && result.pendingTrashCount == 0) {
+            LaunchedEffect(result) {
+                val counts = result.summary
+                val changes = listOfNotNull(
+                    "上传 ${counts.uploads}".takeIf { counts.uploads > 0 },
+                    "下载 ${counts.downloads}".takeIf { counts.downloads > 0 },
+                    "回收 ${counts.localTrash + counts.remoteTrash}".takeIf { counts.localTrash + counts.remoteTrash > 0 },
+                    "跳过 ${counts.skipped}".takeIf { counts.skipped > 0 }
+                )
+                vm.clearSyncResult()
+                val title = when {
+                    changes.isEmpty() -> "文件已是最新"
+                    counts.uploads + counts.downloads + counts.localTrash + counts.remoteTrash == 0 -> "没有待同步文件"
+                    else -> "同步完成"
+                }
+                vm.notify((listOf(title) + changes).joinToString(" · "))
+            }
+        } else SyncResultSheet(result, vm, work) {
             vm.clearSyncResult()
             onOpenScreenshots()
         }
         return
     }
-    if (preview != null && state.previewOnly && work.panel != Panel.CONFLICT) return
+    if (preview != null && work.panel != Panel.CONFLICT) {
+        if (!fullPreview) SyncConfirmationSheet(preview, state, vm) { details = true }
+        return
+    }
     when (work.panel) {
         Panel.ACCOUNT, Panel.ACCOUNT_INFO, Panel.DELETE_ACCOUNT, Panel.ACCOUNT_ROOT, Panel.BROWSE ->
             AccountSheets(work, state, vm)
