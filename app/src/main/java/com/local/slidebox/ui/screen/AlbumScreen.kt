@@ -23,6 +23,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.local.slidebox.data.albumKey
@@ -40,6 +42,9 @@ private enum class Filter(val title: String) {
 
 // Bound the number of live covers and text layouts, even when the user has hundreds of albums.
 internal const val MAX_EAGER_ALBUMS = 30
+
+internal fun albumDragSlop(systemPx: Float, minimumPx: Float): Float =
+    minOf(systemPx, maxOf(systemPx * 0.75f, minimumPx))
 
 internal fun albumColumns(widthDp: Float, fontScale: Float): Int {
     val minCell = maxOf(92f, 72f * fontScale)
@@ -177,9 +182,10 @@ private fun AlbumRows(
     val listScroll = rememberScrollState()
     val lazyGrid = rememberLazyListState()
     val lazyList = rememberLazyListState()
-    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 22.dp)) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         val density = LocalDensity.current
-        val contentWidth = maxWidth
+        val gutter = 22.dp
+        val contentWidth = maxWidth - gutter * 2
         val columns = if (grid) albumColumns(contentWidth.value, density.fontScale) else 1
         val coverWidth = if (grid) (contentWidth - 16.dp * (columns - 1)) / columns else 54.dp
         val pixels = with(density) { coverWidth.roundToPx() }.coerceIn(96, 480)
@@ -201,16 +207,27 @@ private fun AlbumRows(
                 repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
-        if (albums.size <= MAX_EAGER_ALBUMS) {
-            Column(Modifier.fillMaxSize().verticalScroll(if (grid) gridScroll else listScroll)) {
-                shortcuts?.invoke()
-                rows.forEach { rowContent(it) }
-            }
-        } else {
-            LazyColumn(Modifier.fillMaxSize(), state = if (grid) lazyGrid else lazyList) {
-                if (shortcuts != null) item(key = "shortcuts", contentType = "shortcuts") { shortcuts() }
-                itemsIndexed(rows, key = { _, row -> "row:${row.first().id}" },
-                    contentType = { _, _ -> columns }) { _, row -> rowContent(row) }
+        // Scope the drag threshold to album browsing. Keep the platform's long-press timing.
+        val system = LocalViewConfiguration.current
+        val slop = with(density) { albumDragSlop(system.touchSlop, 6.dp.toPx()) }
+        val browsing = remember(system, slop) {
+            object : ViewConfiguration by system { override val touchSlop = slop }
+        }
+        CompositionLocalProvider(LocalViewConfiguration provides browsing) {
+            // Insets belong inside the scrolling surface so a drag can start in either gutter.
+            if (albums.size <= MAX_EAGER_ALBUMS) {
+                Column(Modifier.fillMaxSize().verticalScroll(if (grid) gridScroll else listScroll)
+                    .padding(horizontal = gutter)) {
+                    shortcuts?.invoke()
+                    rows.forEach { rowContent(it) }
+                }
+            } else {
+                LazyColumn(Modifier.fillMaxSize(), state = if (grid) lazyGrid else lazyList,
+                    contentPadding = PaddingValues(horizontal = gutter)) {
+                    if (shortcuts != null) item(key = "shortcuts", contentType = "shortcuts") { shortcuts() }
+                    itemsIndexed(rows, key = { _, row -> "row:${row.first().id}" },
+                        contentType = { _, _ -> columns }) { _, row -> rowContent(row) }
+                }
             }
         }
     }
@@ -226,8 +243,10 @@ private fun AlbumShortcuts(
     } }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 20.dp)) {
         val count = 3 + listOfNotNull(camera, shots).size
-        val width = maxOf(maxWidth / count, (55f * LocalDensity.current.fontScale).dp)
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
+        val minWidth = (55f * LocalDensity.current.fontScale).dp
+        val overflow = minWidth * count > maxWidth
+        val width = if (overflow) minWidth else maxWidth / count
+        Row(if (overflow) Modifier.horizontalScroll(rememberScrollState()) else Modifier.fillMaxWidth()) {
             AlbumShortcut("全部照片", SlideIcons.Grid, Modifier.width(width)) { onCollection(PhotoSourceType.ALL, "全部照片") }
             AlbumShortcut("待整理", SlideIcons.Albums, Modifier.width(width)) { onCollection(PhotoSourceType.UNCATEGORIZED, "待整理") }
             AlbumShortcut("最近添加", SlideIcons.Time, Modifier.width(width)) { onCollection(PhotoSourceType.RECENT, "最近添加") }

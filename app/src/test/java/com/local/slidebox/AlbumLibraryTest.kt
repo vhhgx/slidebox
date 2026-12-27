@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import com.local.slidebox.ui.screen.albumColumns
+import com.local.slidebox.ui.screen.albumDragSlop
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
@@ -23,6 +24,13 @@ class AlbumLibraryTest {
         path, "server", "album:$path", SyncTargetType.ALBUM, "旅行", path, path, null, "inbox",
         direction, enabled = true, lastSyncAt = null
     )
+
+    @Test fun browsingStartsEarlierWithoutIncreasingSmallSystemThresholds() {
+        assertEquals(18f, albumDragSlop(24f, 18f), 0.001f)
+        assertEquals(18f, albumDragSlop(20f, 18f), 0.001f)
+        assertEquals(12f, albumDragSlop(12f, 18f), 0.001f)
+        assertEquals(30f, albumDragSlop(40f, 18f), 0.001f)
+    }
 
     @Test fun gridReservesRoomForLargeFontsAndNarrowScreens() {
         assertEquals(3, albumColumns(476f, 1.22f))

@@ -82,11 +82,16 @@ fun AlbumViewerScreen(albumId: String, title: String, onBack: () -> Unit, onSort
         snackbar.showSnackbar(text)
         vm.message = null
     }
-    val lastVisible by remember { derivedStateOf { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 } }
-    LaunchedEffect(index, lastVisible, vm.photos.size, vm.busy) {
-        if (vm.photos.isNotEmpty() && vm.loadError == null && maxOf(index, lastVisible) >= vm.photos.size - 16) {
-            vm.loadMore()
+    // Observe the paging boundary instead of restarting the effect for every new row.
+    val nearEnd by remember(grid, vm) {
+        derivedStateOf {
+            val count = vm.photos.size
+            count > 0 && !vm.endReached && vm.loadError == null &&
+                maxOf(index, grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) >= count - 16
         }
+    }
+    LaunchedEffect(nearEnd, vm.photos.size, vm.busy) {
+        if (nearEnd && !vm.busy) vm.loadMore()
     }
     LaunchedEffect(vm.photos.size) { if (vm.photos.isEmpty()) index = -1 }
     val scope = rememberCoroutineScope()
