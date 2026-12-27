@@ -26,6 +26,7 @@ object ScreenshotScheduler {
         val wm = WorkManager.getInstance(context)
         wm.cancelAllWorkByTag(WATCH)
         wm.cancelUniqueWork(SCAN)
+        wm.cancelUniqueWork("screenshot-delay")
         if (!enabled) {
             wm.cancelUniqueWork(CHECK)
             return
@@ -44,10 +45,16 @@ object ScreenshotScheduler {
             .setConstraints(trigger).addTag(WATCH).build())
     }
 
+    fun later(context: Context, seconds: Long) {
+        WorkManager.getInstance(context).enqueueUniqueWork("screenshot-delay", ExistingWorkPolicy.REPLACE,
+            OneTimeWorkRequestBuilder<ScreenshotWakeWorker>().setInitialDelay(seconds.coerceAtLeast(1), TimeUnit.SECONDS).build())
+    }
+
     fun scan(context: Context) {
+        val wifi = ScreenshotStore(context).current().wifiOnly
         WorkManager.getInstance(context).enqueueUniqueWork(SCAN, ExistingWorkPolicy.APPEND_OR_REPLACE,
             OneTimeWorkRequestBuilder<ScreenshotWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(if (wifi) NetworkType.UNMETERED else NetworkType.CONNECTED).build())
                 .build())
     }
 }
@@ -66,7 +73,12 @@ class ScreenshotWorker(context: Context, params: WorkerParameters) : CoroutineWo
     override suspend fun doWork(): Result {
         val app = applicationContext as PhotoSorterApp
         return try {
-            if (ScreenshotArchive(app).scan()) runCatching { notifyPending(app) }
+            val pending = ScreenshotArchive(app).scan()
+            val prefs = app.getSharedPreferences("screenshot_settings", Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis() / 1000
+            val due = app.database.screenshots().dueCount(prefs.getLong("lastDueCheck", 0), now)
+            if (pending || due > 0) runCatching { notifyPending(app) }
+            if (due > 0) prefs.edit().putLong("lastDueCheck", now).apply()
             Result.success()
         } catch (cancel: CancellationException) {
             throw cancel
@@ -85,7 +97,7 @@ class ScreenshotWorker(context: Context, params: WorkerParameters) : CoroutineWo
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val open = PendingIntent.getActivity(ctx, 416, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         manager.notify(416, NotificationCompat.Builder(ctx, channel).setSmallIcon(R.drawable.ic_stat_sync)
-            .setContentTitle("截图已归档并校验").setContentText("点按查看并确认是否回收手机原图")
+            .setContentTitle("截图整理待确认").setContentText("查看待移动或待回收的截图")
             .setContentIntent(open).setAutoCancel(true).build())
     }
 }

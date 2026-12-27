@@ -189,7 +189,7 @@ class SyncRepository(
             val existingRow = draft.id?.let { accountDao.getAccount(it) }
             val account = draft.toAccount(now, existingRow?.createdAt ?: now)
             accountMutationMutex.withLock {
-                val screenshotId = ScreenshotStore(context).current().activeRemoteAccountId
+                val screenshotId = ScreenshotStore(context).current().remoteIds.firstOrNull { it == existingRow?.id }
                 val reason = if (existingRow != null) {
                     val existing = existingRow.toModel(passwordCipher.decrypt(existingRow.encryptedPassword))
                     SyncAccountMutationPolicy.blockingReason(
@@ -226,7 +226,7 @@ class SyncRepository(
             accountDao.getAccount(accountId)
                 ?: return@withContext Result.failure(IllegalArgumentException("同步账号不存在"))
             accountMutationMutex.withLock {
-                val screenshotId = ScreenshotStore(context).current().activeRemoteAccountId
+                val screenshotId = ScreenshotStore(context).current().remoteIds.firstOrNull { it == accountId }
                 SyncAccountMutationPolicy.screenshotBlockingReason(accountId, screenshotId)?.let { reason ->
                     return@withContext Result.failure(IllegalStateException(reason))
                 }
